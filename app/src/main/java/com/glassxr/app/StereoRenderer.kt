@@ -140,19 +140,20 @@ class StereoRenderer(
         val sensorWorldToDevice = FloatArray(16)
         val rot: Int
         synchronized(rawHeadMatrix) {
-            Matrix.transposeM(sensorWorldToDevice, 0, rawHeadMatrix, 0)
+            // getRotationMatrixFromVector is row-major; OpenGL column-major reads it as R^T (World -> Device)
+            System.arraycopy(rawHeadMatrix, 0, sensorWorldToDevice, 0, 16)
             rot = displayRotation
         }
 
         // Step 1: Convert OpenGL World (Y-up, -Z-forward) -> Android Sensor World (Z-up, Y-forward)
         val glWorldToSensorWorld = FloatArray(16)
         Matrix.setIdentityM(glWorldToSensorWorld, 0)
-        Matrix.rotateM(glWorldToSensorWorld, 0, -90f, 1f, 0f, 0f)
+        Matrix.rotateM(glWorldToSensorWorld, 0, 90f, 1f, 0f, 0f)
 
         // Step 2: Convert Portrait Device -> Landscape Eye Camera
         val deviceToGlCam = FloatArray(16)
         Matrix.setIdentityM(deviceToGlCam, 0)
-        val zAngle = if (rot == Surface.ROTATION_270) 90f else -90f
+        val zAngle = if (rot == Surface.ROTATION_270) -90f else 90f
         Matrix.rotateM(deviceToGlCam, 0, zAngle, 0f, 0f, 1f)
 
         val temp = FloatArray(16)
