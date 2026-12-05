@@ -4,6 +4,9 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -14,17 +17,24 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.media.ImageReader
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -36,50 +46,101 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var sensorManager: SensorManager
     private var rotationSensor: Sensor? = null
 
+    private lateinit var handTracker: HandTracker
+    private lateinit var webView: WebView
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val webBitmap = Bitmap.createBitmap(800, 500, Bitmap.Config.ARGB_8888)
+    private val webCanvas = Canvas(webBitmap)
+
     private val rotationMatrix = FloatArray(16)
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
-    private var activeCameraId: String? = null
     private var pendingSurfaceTexture: SurfaceTexture? = null
 
+    private val webCaptureRunnable = object : Runnable {
+        override fun run() {
+            if (::webView.isInitialized && ::renderer.isInitialized) {
+                webView.draw(webCanvas)
+                renderer.updateWebBitmap(webBitmap)
+            }
+            mainHandler.postDelayed(this, 80)
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestHighRefreshRate()
 
-        renderer = StereoRenderer(this) { surfaceTexture ->
-            pendingSurfaceTexture = surfaceTexture
-            runOnUiThread {
-                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
-                    == PackageManager.PERMISSION_GRANTED
-                ) {
-                    openUltrawideCamera(surfaceTexture)
-                }
+        handTracker = HandTracker(this) { hands ->
+            if (::renderer.isInitialized) {
+                renderer.updateHands(hands)
             }
         }
+
+        val root = FrameLayout(this)
+
+        webView = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    url?.let { renderer.onWebUrlChanged(it) }
+                }
+            }
+            loadUrl("https://www.google.com")
+        }
+        root.addView(webView, FrameLayout.LayoutParams(800, 500))
+
+        renderer = StereoRenderer(
+            context = this,
+            onCameraSurfaceReady = { surfaceTexture ->
+                pendingSurfaceTexture = surfaceTexture
+                runOnUiThread {
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                        == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        openUltrawideCamera(surfaceTexture)
+                    }
+                }
+            },
+            onWebAction = { action, x, y, text ->
+                runOnUiThread {
+                    handleWebAction(action, x, y, text)
+                }
+            }
+        )
 
         glSurfaceView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
             holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(holder: SurfaceHolder) {
+                override fun surfaceCreated(holder: SurfaceHolder) = applySurfaceFrameRate(holder.surface)
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
                     applySurfaceFrameRate(holder.surface)
-                }
-                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                    applySurfaceFrameRate(holder.surface)
-                }
                 override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
             })
-            setOnClickListener {
-                renderer.recenterYaw()
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    // Double-tap / tap screen to recenter or toggle taskbar
+                    renderer.handleScreenTap(event.x / width.coerceAtLeast(1), event.y / height.coerceAtLeast(1))
+                }
+                true
             }
         }
-        setContentView(glSurfaceView)
+        root.addView(glSurfaceView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        setContentView(root)
         hideSystemUI()
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -93,12 +154,48 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun handleWebAction(action: String, u: Float, v: Float, text: String) {
+        when (action) {
+            "BACK" -> if (webView.canGoBack()) webView.goBack()
+            "RELOAD" -> webView.reload()
+            "LOAD_URL" -> {
+                val url = if (text.startsWith("http")) text else "https://www.google.com/search?q=$text"
+                webView.loadUrl(url)
+            }
+            "TYPE" -> {
+                val escaped = text.replace("'", "\\'")
+                webView.evaluateJavascript(
+                    "(function(){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){el.value+='$escaped';el.dispatchEvent(new Event('input',{bubbles:true}));}})();",
+                    null
+                )
+            }
+            "BACKSPACE" -> {
+                webView.evaluateJavascript(
+                    "(function(){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){el.value=el.value.slice(0,-1);el.dispatchEvent(new Event('input',{bubbles:true}));}})();",
+                    null
+                )
+            }
+            "ENTER" -> {
+                webView.evaluateJavascript(
+                    "(function(){var el=document.activeElement;if(el&&el.form){el.form.submit();}})();",
+                    null
+                )
+            }
+            "CLICK" -> {
+                val px = u * webView.width
+                val py = v * webView.height
+                val now = SystemClock.uptimeMillis()
+                webView.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, px, py, 0))
+                webView.dispatchTouchEvent(MotionEvent.obtain(now, now + 30, MotionEvent.ACTION_UP, px, py, 0))
+            }
+        }
+    }
+
     private fun applySurfaceFrameRate(surface: Surface) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
                 surface.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-            } catch (_: Exception) {
-            }
+            } catch (_: Exception) {}
         }
     }
 
@@ -144,57 +241,59 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun findWidestBackCamera(): Pair<String?, String> {
+    private fun findWidestBackCamera(): String? {
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         var bestId: String? = null
         var smallestFocal = Float.MAX_VALUE
         try {
             for (id in cm.cameraIdList) {
                 val chars = cm.getCameraCharacteristics(id)
-                val facing = chars.get(CameraCharacteristics.LENS_FACING)
-                if (facing == CameraCharacteristics.LENS_FACING_BACK) {
-                    val focals = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    val minFocal = focals?.minOrNull() ?: Float.MAX_VALUE
+                if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK) {
+                    val minFocal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.minOrNull() ?: Float.MAX_VALUE
                     if (minFocal < smallestFocal) {
                         smallestFocal = minFocal
                         bestId = id
                     }
                 }
             }
-        } catch (e: Exception) {
-            return null to "Camera error"
-        }
-        val label = if (bestId != null) {
-            String.format("Ultrawide ID %s (%.2fmm)", bestId, smallestFocal)
-        } else {
-            "No back camera"
-        }
-        return bestId to label
+        } catch (_: Exception) {}
+        return bestId
     }
 
     @SuppressLint("MissingPermission")
     private fun openUltrawideCamera(surfaceTexture: SurfaceTexture) {
         if (cameraDevice != null) return
-        val (camId, label) = findWidestBackCamera()
-        renderer.cameraSummary = label
-        if (camId == null) return
-        activeCameraId = camId
+        val camId = findWidestBackCamera() ?: return
 
         startCameraThread()
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         try {
-            surfaceTexture.setDefaultBufferSize(1920, 1080)
+            surfaceTexture.setDefaultBufferSize(1280, 720)
             val previewSurface = Surface(surfaceTexture)
+
+            imageReader = ImageReader.newInstance(320, 180, ImageFormat.YUV_420_888, 2).apply {
+                setOnImageAvailableListener({ reader ->
+                    val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    try {
+                        handTracker.processYuvImage(img)
+                    } finally {
+                        img.close()
+                    }
+                }, cameraHandler)
+            }
+            val mlSurface = imageReader!!.surface
+
             cm.openCamera(camId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     cameraDevice = camera
                     try {
                         val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                             addTarget(previewSurface)
+                            addTarget(mlSurface)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                         }
                         camera.createCaptureSession(
-                            listOf(previewSurface),
+                            listOf(previewSurface, mlSurface),
                             object : CameraCaptureSession.StateCallback() {
                                 override fun onConfigured(session: CameraCaptureSession) {
                                     captureSession = session
@@ -202,15 +301,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                                         session.setRepeatingRequest(builder.build(), null, cameraHandler)
                                     } catch (_: Exception) {}
                                 }
-                                override fun onConfigureFailed(session: CameraCaptureSession) {
-                                    renderer.cameraSummary = "Camera session failed"
-                                }
+                                override fun onConfigureFailed(session: CameraCaptureSession) = Unit
                             },
                             cameraHandler
                         )
-                    } catch (e: Exception) {
-                        renderer.cameraSummary = "Preview err: ${e.message}"
-                    }
+                    } catch (_: Exception) {}
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
@@ -221,12 +316,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
                     cameraDevice = null
-                    renderer.cameraSummary = "Camera open err: $error"
                 }
             }, cameraHandler)
-        } catch (e: Exception) {
-            renderer.cameraSummary = "Open err: ${e.message}"
-        }
+        } catch (_: Exception) {}
     }
 
     private fun startCameraThread() {
@@ -241,6 +333,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         captureSession = null
         cameraDevice?.close()
         cameraDevice = null
+        imageReader?.close()
+        imageReader = null
         cameraThread?.quitSafely()
         cameraThread = null
         cameraHandler = null
@@ -249,6 +343,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onResume() {
         super.onResume()
         glSurfaceView.onResume()
+        mainHandler.post(webCaptureRunnable)
         rotationSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
         }
@@ -264,9 +359,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onPause() {
         super.onPause()
+        mainHandler.removeCallbacks(webCaptureRunnable)
         sensorManager.unregisterListener(this)
         closeCamera()
         glSurfaceView.onPause()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        handTracker.close()
     }
 
     override fun onSensorChanged(event: SensorEvent) {
