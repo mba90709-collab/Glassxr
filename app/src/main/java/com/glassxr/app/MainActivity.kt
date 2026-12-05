@@ -79,6 +79,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         requestHighRefreshRate()
 
         handTracker = HandTracker(this) { hands ->
+            if (::renderer.isInitialized) renderer.handStatus = handTracker.statusText
             if (::renderer.isInitialized) {
                 renderer.updateHands(hands)
             }
@@ -268,14 +269,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         startCameraThread()
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         try {
+            val chars = cm.getCameraCharacteristics(camId)
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
+            val mlSize = yuvSizes?.filter { it.width >= 320 && it.height >= 240 }
+                ?.minByOrNull { it.width * it.height }
+                ?: android.util.Size(640, 480)
+
             surfaceTexture.setDefaultBufferSize(1280, 720)
             val previewSurface = Surface(surfaceTexture)
 
-            imageReader = ImageReader.newInstance(320, 180, ImageFormat.YUV_420_888, 2).apply {
+            imageReader = ImageReader.newInstance(mlSize.width, mlSize.height, ImageFormat.YUV_420_888, 2).apply {
                 setOnImageAvailableListener({ reader ->
                     val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
                     try {
-                        handTracker.processYuvImage(img)
+                        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            display?.rotation ?: Surface.ROTATION_90
+                        } else {
+                            @Suppress("DEPRECATION")
+                            windowManager.defaultDisplay.rotation
+                        }
+                        handTracker.processYuvImage(img, rot == Surface.ROTATION_270)
                     } finally {
                         img.close()
                     }
