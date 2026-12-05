@@ -1,17 +1,26 @@
 package com.glassxr.app
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -29,17 +38,46 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private val rotationMatrix = FloatArray(16)
 
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var cameraThread: HandlerThread? = null
+    private var cameraHandler: Handler? = null
+    private var activeCameraId: String? = null
+    private var pendingSurfaceTexture: SurfaceTexture? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestHighRefreshRate()
 
-        renderer = StereoRenderer(this)
+        renderer = StereoRenderer(this) { surfaceTexture ->
+            pendingSurfaceTexture = surfaceTexture
+            runOnUiThread {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                    == PackageManager.PERMISSION_GRANTED
+                ) {
+                    openUltrawideCamera(surfaceTexture)
+                }
+            }
+        }
+
         glSurfaceView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    applySurfaceFrameRate(holder.surface)
+                }
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    applySurfaceFrameRate(holder.surface)
+                }
+                override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+            })
+            setOnClickListener {
+                renderer.recenterYaw()
+            }
         }
         setContentView(glSurfaceView)
         hideSystemUI()
@@ -52,8 +90,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             != PackageManager.PERMISSION_GRANTED
         ) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 100)
-        } else {
-            inspectBackCameras()
+        }
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                surface.setFrameRate(120f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -64,7 +109,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 100 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            inspectBackCameras()
+            pendingSurfaceTexture?.let { openUltrawideCamera(it) }
         }
     }
 
@@ -99,26 +144,106 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun inspectBackCameras() {
+    private fun findWidestBackCamera(): Pair<String?, String> {
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-        val infoList = mutableListOf<String>()
+        var bestId: String? = null
+        var smallestFocal = Float.MAX_VALUE
         try {
             for (id in cm.cameraIdList) {
                 val chars = cm.getCameraCharacteristics(id)
                 val facing = chars.get(CameraCharacteristics.LENS_FACING)
                 if (facing == CameraCharacteristics.LENS_FACING_BACK) {
                     val focals = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                    val focalStr = focals?.joinToString(",") { String.format("%.2fmm", it) } ?: "?"
-                    val physicals = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        chars.physicalCameraIds.joinToString(",")
-                    } else ""
-                    infoList.add("ID $id: $focalStr" + if (physicals.isNotEmpty()) " [phys:$physicals]" else "")
+                    val minFocal = focals?.minOrNull() ?: Float.MAX_VALUE
+                    if (minFocal < smallestFocal) {
+                        smallestFocal = minFocal
+                        bestId = id
+                    }
                 }
             }
         } catch (e: Exception) {
-            infoList.add("Camera scan error: ${e.message}")
+            return null to "Camera error"
         }
-        renderer.cameraSummary = if (infoList.isEmpty()) "No back cameras" else infoList.joinToString(" | ")
+        val label = if (bestId != null) {
+            String.format("Ultrawide ID %s (%.2fmm)", bestId, smallestFocal)
+        } else {
+            "No back camera"
+        }
+        return bestId to label
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openUltrawideCamera(surfaceTexture: SurfaceTexture) {
+        if (cameraDevice != null) return
+        val (camId, label) = findWidestBackCamera()
+        renderer.cameraSummary = label
+        if (camId == null) return
+        activeCameraId = camId
+
+        startCameraThread()
+        val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        try {
+            surfaceTexture.setDefaultBufferSize(1920, 1080)
+            val previewSurface = Surface(surfaceTexture)
+            cm.openCamera(camId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    cameraDevice = camera
+                    try {
+                        val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                            addTarget(previewSurface)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                        }
+                        camera.createCaptureSession(
+                            listOf(previewSurface),
+                            object : CameraCaptureSession.StateCallback() {
+                                override fun onConfigured(session: CameraCaptureSession) {
+                                    captureSession = session
+                                    try {
+                                        session.setRepeatingRequest(builder.build(), null, cameraHandler)
+                                    } catch (_: Exception) {}
+                                }
+                                override fun onConfigureFailed(session: CameraCaptureSession) {
+                                    renderer.cameraSummary = "Camera session failed"
+                                }
+                            },
+                            cameraHandler
+                        )
+                    } catch (e: Exception) {
+                        renderer.cameraSummary = "Preview err: ${e.message}"
+                    }
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    camera.close()
+                    cameraDevice = null
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    camera.close()
+                    cameraDevice = null
+                    renderer.cameraSummary = "Camera open err: $error"
+                }
+            }, cameraHandler)
+        } catch (e: Exception) {
+            renderer.cameraSummary = "Open err: ${e.message}"
+        }
+    }
+
+    private fun startCameraThread() {
+        if (cameraThread == null) {
+            cameraThread = HandlerThread("CameraBackground").also { it.start() }
+            cameraHandler = Handler(cameraThread!!.looper)
+        }
+    }
+
+    private fun closeCamera() {
+        captureSession?.close()
+        captureSession = null
+        cameraDevice?.close()
+        cameraDevice = null
+        cameraThread?.quitSafely()
+        cameraThread = null
+        cameraHandler = null
     }
 
     override fun onResume() {
@@ -127,12 +252,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         rotationSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
         }
+        pendingSurfaceTexture?.let {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED
+            ) {
+                openUltrawideCamera(it)
+            }
+        }
         hideSystemUI()
     }
 
     override fun onPause() {
         super.onPause()
         sensorManager.unregisterListener(this)
+        closeCamera()
         glSurfaceView.onPause()
     }
 
@@ -141,7 +274,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             event.sensor.type == Sensor.TYPE_ROTATION_VECTOR
         ) {
             SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-            renderer.updateHeadRotation(rotationMatrix)
+            val displayRot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.rotation ?: Surface.ROTATION_90
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay.rotation
+            }
+            renderer.updateHeadRotation(rotationMatrix, displayRot)
         }
     }
 
