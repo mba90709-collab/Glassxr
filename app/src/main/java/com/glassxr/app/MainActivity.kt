@@ -73,8 +73,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private val webCaptureRunnable = object : Runnable {
         override fun run() {
             if (::webView.isInitialized && ::renderer.isInitialized) {
-                webView.draw(webCanvas)
-                renderer.updateWebBitmap(webBitmap)
+                try {
+                    webView.draw(webCanvas)
+                    renderer.updateWebBitmap(webBitmap)
+                } catch (_: Throwable) {}
             }
             mainHandler.postDelayed(this, 100)
         }

@@ -33,6 +33,8 @@ class HandTracker(
     private var handLandmarker: HandLandmarker? = null
     private val mlExecutor = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
+    private val isClosed = AtomicBoolean(false)
+    private var lastTimestampMs = 0L
 
     private var cropPixels: IntArray? = null
     private var cropBitmap: Bitmap? = null
@@ -90,6 +92,7 @@ class HandTracker(
     }
 
     fun submitYuvFrame(image: Image, rotationDeg: Int) {
+        if (isClosed.get()) return
         val landmarker = handLandmarker ?: return
         if (!busy.compareAndSet(false, true)) return
 
@@ -157,9 +160,13 @@ class HandTracker(
 
             mlExecutor.execute {
                 try {
+                    if (isClosed.get()) { busy.set(false); return@execute }
+                    val nowTs = SystemClock.uptimeMillis()
+                    val ts = if (nowTs > lastTimestampMs) nowTs else lastTimestampMs + 1L
+                    lastTimestampMs = ts
                     val mpImage = BitmapImageBuilder(copyBmp).build()
-                    landmarker.detectAsync(mpImage, SystemClock.uptimeMillis())
-                } catch (_: Exception) {
+                    landmarker.detectAsync(mpImage, ts)
+                } catch (_: Throwable) {
                     busy.set(false)
                 }
             }
@@ -288,7 +295,8 @@ class HandTracker(
     }
 
     fun close() {
-        handLandmarker?.close()
+        isClosed.set(true)
+        try { handLandmarker?.close() } catch (_: Throwable) {}
         handLandmarker = null
         mlExecutor.shutdownNow()
     }

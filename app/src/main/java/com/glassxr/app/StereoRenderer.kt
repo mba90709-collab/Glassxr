@@ -139,8 +139,10 @@ class StereoRenderer(
     private var webClickV = 0f
     private var wasPinching = false
 
-    @Volatile
-    private var webBitmapCopy: Bitmap? = null
+    private val webLock = Any()
+    private val webTransferBitmap: Bitmap = Bitmap.createBitmap(1024, 640, Bitmap.Config.ARGB_8888)
+    private val webTransferCanvas: Canvas = Canvas(webTransferBitmap)
+    private val webDirty = AtomicBoolean(false)
 
     private val handConnections = listOf(
         0 to 1, 1 to 2, 2 to 3, 3 to 4,
@@ -173,23 +175,22 @@ class StereoRenderer(
     }
 
     fun updateWebBitmap(bmp: Bitmap) {
-        webBitmapCopy = bmp.copy(Bitmap.Config.ARGB_8888, false)
-        val browserWin = windows.firstOrNull { it.id == AppType.BROWSER } ?: return
-        if (browserWin.isVisible && !browserWin.isMinimized) {
-            browserOverlay.render(browserWin, webBitmapCopy)
+        synchronized(webLock) {
+            if (!bmp.isRecycled) {
+                webTransferCanvas.drawBitmap(bmp, 0f, 0f, null)
+            }
         }
+        webDirty.set(true)
     }
 
     fun onWebUrlChanged(url: String) {
         browserOverlay.currentUrl = url
-        val browserWin = windows.firstOrNull { it.id == AppType.BROWSER } ?: return
-        browserOverlay.render(browserWin, webBitmapCopy)
+        webDirty.set(true)
     }
 
     fun onWebZoomChanged(zoom: Int) {
         browserOverlay.zoomPercent = zoom
-        val browserWin = windows.firstOrNull { it.id == AppType.BROWSER } ?: return
-        browserOverlay.render(browserWin, webBitmapCopy)
+        webDirty.set(true)
     }
 
     fun handleScreenTap(normX: Float, normY: Float) {
@@ -271,7 +272,7 @@ class StereoRenderer(
         when (w.id) {
             AppType.CALCULATOR -> calcLogic.render(w)
             AppType.KEYBOARD -> keyboardLogic.render(w)
-            AppType.BROWSER -> browserOverlay.render(w, webBitmapCopy)
+            AppType.BROWSER -> synchronized(webLock) { browserOverlay.render(w, webTransferBitmap) }
             AppType.GALLERY_3D -> galleryOverlay.render(w)
         }
     }
@@ -310,6 +311,15 @@ class StereoRenderer(
         if (fullStatus != lastStatusText) {
             renderStatusPill(fullStatus)
             lastStatusText = fullStatus
+        }
+
+        if (webDirty.getAndSet(false)) {
+            val browserWin = windows.firstOrNull { it.id == AppType.BROWSER }
+            if (browserWin != null && browserWin.isVisible && !browserWin.isMinimized) {
+                synchronized(webLock) {
+                    browserOverlay.render(browserWin, webTransferBitmap)
+                }
+            }
         }
 
         for (w in windows) {
