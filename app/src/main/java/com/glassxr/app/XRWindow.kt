@@ -19,17 +19,23 @@ enum class AppType {
 class XRWindow(
     val id: AppType,
     val title: String,
-    var yawDeg: Float,     // Horizontal angle around user (0 = front, + = right, - = left)
-    var pitchDeg: Float,   // Vertical angle (+ = up, - = down)
-    var distance: Float,   // Constant comfortable radius from user
+    var yawDeg: Float,
+    var pitchDeg: Float,
+    var distance: Float,
     var width: Float,
     var height: Float,
-    val bmpWidth: Int = 720,
-    val bmpHeight: Int = 480
+    val bmpWidth: Int = 760,
+    val bmpHeight: Int = 500
 ) {
     var isVisible = false
     var isMinimized = false
     var isMaximized = false
+
+    // Hover & Active visual feedback state
+    var hoveredZone: String = "NONE"   // NONE, DRAG, RESIZE, MIN, MAX, CLOSE, CONTENT
+    var activeZone: String = "NONE"    // NONE, DRAG, RESIZE
+    var hoverU: Float = -1f
+    var hoverV: Float = -1f
 
     private var savedYaw = yawDeg
     private var savedPitch = pitchDeg
@@ -47,22 +53,23 @@ class XRWindow(
     private val glassBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         shader = LinearGradient(
             0f, 0f, bmpWidth.toFloat(), bmpHeight.toFloat(),
-            Color.argb(190, 18, 32, 56),
-            Color.argb(170, 12, 22, 42),
+            Color.argb(195, 16, 28, 52),
+            Color.argb(175, 10, 20, 38),
             Shader.TileMode.CLAMP
         )
     }
-    private val titleBarPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(150, 35, 65, 105)
-    }
+    private val titleBarPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 3f
-        color = Color.argb(215, 120, 225, 255)
     }
     private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         textSize = 26f
+        isFakeBoldText = true
+    }
+    private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(110, 255, 175)
+        textSize = 22f
         isFakeBoldText = true
     }
     private val btnPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -73,7 +80,7 @@ class XRWindow(
         textAlign = Paint.Align.CENTER
     }
 
-    val titleBarHeightPx = 56f
+    val titleBarHeightPx = 60f
 
     fun updateTransform() {
         Matrix.setIdentityM(modelMatrix, 0)
@@ -86,7 +93,7 @@ class XRWindow(
     fun toggleMaximize(currentHeadYaw: Float) {
         if (!isMaximized) {
             savedYaw = yawDeg; savedPitch = pitchDeg; savedW = width; savedH = height
-            yawDeg = currentHeadYaw; pitchDeg = 2f; width = 1.85f; height = 1.25f
+            yawDeg = currentHeadYaw; pitchDeg = 2f; width = 3.2f; height = 2.15f
             isMaximized = true
         } else {
             yawDeg = savedYaw; pitchDeg = savedPitch; width = savedW; height = savedH
@@ -97,46 +104,78 @@ class XRWindow(
 
     fun drawGlassFrame() {
         bitmap.eraseColor(Color.TRANSPARENT)
-        val rect = RectF(4f, 4f, bmpWidth - 4f, bmpHeight - 4f)
-        canvas.drawRoundRect(rect, 26f, 26f, glassBgPaint)
+        val rect = RectF(5f, 5f, bmpWidth - 5f, bmpHeight - 5f)
+        canvas.drawRoundRect(rect, 28f, 28f, glassBgPaint)
 
-        val titleRect = RectF(4f, 4f, bmpWidth - 4f, titleBarHeightPx)
-        canvas.drawRoundRect(titleRect, 22f, 22f, titleBarPaint)
-        canvas.drawRoundRect(rect, 26f, 26f, borderPaint)
+        // Title bar color reacts clearly to hover & active grab
+        titleBarPaint.color = when {
+            activeZone == "DRAG" -> Color.argb(215, 35, 175, 115)
+            hoveredZone == "DRAG" -> Color.argb(195, 55, 130, 210)
+            else -> Color.argb(150, 32, 60, 100)
+        }
+        val titleRect = RectF(5f, 5f, bmpWidth - 5f, titleBarHeightPx)
+        canvas.drawRoundRect(titleRect, 24f, 24f, titleBarPaint)
 
-        canvas.drawText(title, 24f, 39f, titlePaint)
+        // Outer glowing border reacts clearly to drag/resize
+        borderPaint.strokeWidth = if (activeZone != "NONE") 7f else if (hoveredZone != "NONE") 4.5f else 3f
+        borderPaint.color = when (activeZone) {
+            "DRAG", "RESIZE" -> Color.argb(245, 70, 255, 145)
+            else -> if (hoveredZone != "NONE") Color.argb(235, 130, 235, 255) else Color.argb(180, 100, 195, 245)
+        }
+        canvas.drawRoundRect(rect, 28f, 28f, borderPaint)
 
-        val by = 29f
-        val r = 16f
-        val closeX = bmpWidth - 34f
-        val maxX = bmpWidth - 78f
-        val minX = bmpWidth - 122f
+        val statusSuffix = when (activeZone) {
+            "DRAG" -> "  [MOVING]"
+            "RESIZE" -> "  [RESIZING]"
+            else -> ""
+        }
+        canvas.drawText(title, 24f, 41f, titlePaint)
+        if (statusSuffix.isNotEmpty()) {
+            canvas.drawText(statusSuffix, 24f + titlePaint.measureText(title), 41f, badgePaint)
+        }
 
-        btnPaint.color = Color.argb(215, 240, 185, 50)
-        canvas.drawCircle(minX, by, r, btnPaint)
+        // Windows-style buttons with hover highlight
+        val by = 32f
+        val r = 18f
+        val closeX = bmpWidth - 36f
+        val maxX = bmpWidth - 84f
+        val minX = bmpWidth - 132f
+
+        btnPaint.color = if (hoveredZone == "MIN") Color.rgb(255, 215, 70) else Color.argb(210, 235, 180, 45)
+        canvas.drawCircle(minX, by, if (hoveredZone == "MIN") r + 3f else r, btnPaint)
         canvas.drawText("-", minX, by + 7f, btnTextPaint)
 
-        btnPaint.color = Color.argb(215, 65, 200, 120)
-        canvas.drawCircle(maxX, by, r, btnPaint)
+        btnPaint.color = if (hoveredZone == "MAX") Color.rgb(95, 245, 150) else Color.argb(210, 60, 195, 115)
+        canvas.drawCircle(maxX, by, if (hoveredZone == "MAX") r + 3f else r, btnPaint)
         canvas.drawText(if (isMaximized) "❐" else "□", maxX, by + 7f, btnTextPaint)
 
-        btnPaint.color = Color.argb(220, 235, 75, 85)
-        canvas.drawCircle(closeX, by, r, btnPaint)
+        btnPaint.color = if (hoveredZone == "CLOSE") Color.rgb(255, 100, 110) else Color.argb(215, 230, 70, 80)
+        canvas.drawCircle(closeX, by, if (hoveredZone == "CLOSE") r + 3f else r, btnPaint)
         canvas.drawText("×", closeX, by + 8f, btnTextPaint)
 
-        canvas.drawText("◢", bmpWidth - 28f, bmpHeight - 14f, btnTextPaint)
+        // Large, unmistakable Resize Corner Handle (bottom-right)
+        val resizeRect = RectF(bmpWidth - 78f, bmpHeight - 78f, bmpWidth - 8f, bmpHeight - 8f)
+        val resizePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = when {
+                activeZone == "RESIZE" -> Color.argb(235, 50, 245, 130)
+                hoveredZone == "RESIZE" -> Color.argb(220, 60, 200, 255)
+                else -> Color.argb(145, 70, 130, 195)
+            }
+        }
+        canvas.drawRoundRect(resizeRect, 18f, 18f, resizePaint)
+        canvas.drawText("⤢", resizeRect.centerX(), resizeRect.centerY() + 9f, btnTextPaint)
     }
 
     fun hitTestAction(u: Float, v: Float): String {
         val px = u * bmpWidth
         val py = v * bmpHeight
         if (py <= titleBarHeightPx) {
-            if (px >= bmpWidth - 54f) return "CLOSE"
-            if (px >= bmpWidth - 98f) return "MAX"
-            if (px >= bmpWidth - 142f) return "MIN"
+            if (px >= bmpWidth - 58f) return "CLOSE"
+            if (px >= bmpWidth - 108f) return "MAX"
+            if (px >= bmpWidth - 156f) return "MIN"
             return "DRAG"
         }
-        if (px >= bmpWidth - 56f && py >= bmpHeight - 56f) {
+        if (px >= bmpWidth - 84f && py >= bmpHeight - 84f) {
             return "RESIZE"
         }
         return "CONTENT"

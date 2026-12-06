@@ -22,6 +22,7 @@ class CalculatorLogic {
     )
 
     private val btnBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(145, 55, 85, 130) }
+    private val hoverBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(220, 70, 195, 255) }
     private val opBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(180, 40, 145, 210) }
     private val eqBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 45, 190, 140) }
     private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -43,30 +44,34 @@ class CalculatorLogic {
         val w = win.bmpWidth.toFloat()
         val h = win.bmpHeight.toFloat()
 
-        val dispRect = RectF(24f, 74f, w - 24f, 160f)
+        val dispRect = RectF(24f, 76f, w - 24f, 162f)
         c.drawRoundRect(dispRect, 18f, 18f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(160, 10, 18, 32)
+            color = Color.argb(165, 10, 18, 32)
         })
-        c.drawText(displayText.takeLast(16), w - 42f, 136f, dispPaint)
+        c.drawText(displayText.takeLast(16), w - 42f, 138f, dispPaint)
 
-        val top = 176f
+        val top = 178f
         val rows = 5
         val cols = 4
         val cellW = (w - 48f) / cols
-        val cellH = (h - top - 24f) / rows
+        val cellH = (h - top - 88f) / rows
+        val hPx = win.hoverU * w
+        val hPy = win.hoverV * h
 
         for (r in 0 until rows) {
             for (col in 0 until cols) {
                 val label = buttons[r][col]
                 val rect = RectF(
                     24f + col * cellW + 6f,
-                    top + r * cellH + 6f,
+                    top + r * cellH + 5f,
                     24f + (col + 1) * cellW - 6f,
-                    top + (r + 1) * cellH - 6f
+                    top + (r + 1) * cellH - 5f
                 )
-                val paint = when (label) {
-                    "=" -> eqBg
-                    "÷", "×", "-", "+", "C" -> opBg
+                val isHover = win.hoveredZone == "CONTENT" && rect.contains(hPx, hPy)
+                val paint = when {
+                    isHover -> hoverBg
+                    label == "=" -> eqBg
+                    label in listOf("÷", "×", "-", "+", "C") -> opBg
                     else -> btnBg
                 }
                 c.drawRoundRect(rect, 16f, 16f, paint)
@@ -79,19 +84,18 @@ class CalculatorLogic {
     fun onClick(win: XRWindow, u: Float, v: Float) {
         val px = u * win.bmpWidth
         val py = v * win.bmpHeight
-        val top = 176f
-        if (py < top) return
+        val top = 178f
+        val bottom = win.bmpHeight - 88f
+        if (py < top || py > bottom) return
         val col = ((px - 24f) / ((win.bmpWidth - 48f) / 4f)).toInt().coerceIn(0, 3)
-        val row = ((py - top) / ((win.bmpHeight - top - 24f) / 5f)).toInt().coerceIn(0, 4)
+        val row = ((py - top) / ((bottom - top) / 5f)).toInt().coerceIn(0, 4)
         press(buttons[row][col])
         render(win)
     }
 
     private fun press(k: String) {
         when (k) {
-            "C" -> {
-                displayText = "0"; currentInput = ""; pendingOp = ""; storedValue = 0.0
-            }
+            "C" -> { displayText = "0"; currentInput = ""; pendingOp = ""; storedValue = 0.0 }
             "⌫" -> {
                 if (currentInput.isNotEmpty()) {
                     currentInput = currentInput.dropLast(1)
@@ -100,11 +104,7 @@ class CalculatorLogic {
             }
             "÷", "×", "-", "+" -> {
                 val cur = currentInput.toDoubleOrNull() ?: storedValue
-                if (pendingOp.isNotEmpty() && currentInput.isNotEmpty()) {
-                    storedValue = eval(storedValue, cur, pendingOp)
-                } else {
-                    storedValue = cur
-                }
+                storedValue = if (pendingOp.isNotEmpty() && currentInput.isNotEmpty()) eval(storedValue, cur, pendingOp) else cur
                 pendingOp = k
                 currentInput = ""
                 displayText = formatNum(storedValue) + " " + k
@@ -120,12 +120,9 @@ class CalculatorLogic {
                     resetOnNext = true
                 }
             }
-            "(", ")" -> Unit
             else -> {
-                if (resetOnNext) {
-                    currentInput = ""
-                    resetOnNext = false
-                }
+                if (k == "(" || k == ")") return
+                if (resetOnNext) { currentInput = ""; resetOnNext = false }
                 if (k == "." && currentInput.contains(".")) return
                 currentInput += k
                 displayText = currentInput
@@ -152,7 +149,7 @@ class KeyboardLogic(private val onKey: (String) -> Unit) {
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
         listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "."),
-        listOf("z", "x", "c", "v", "b", "n", "m", "/", "⌫", "CLEAR"),
+        listOf("z", "x", "c", "v", "b", "n", "m", "/", "⌫", "CLR"),
         listOf("https://", "SPACE", ".com", "SEARCH / GO")
     )
 
@@ -163,6 +160,7 @@ class KeyboardLogic(private val onKey: (String) -> Unit) {
         isFakeBoldText = true
     }
     private val keyBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 50, 80, 125) }
+    private val hoverBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(225, 70, 200, 255) }
     private val accentBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 40, 175, 140) }
     private val keyTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -177,14 +175,16 @@ class KeyboardLogic(private val onKey: (String) -> Unit) {
         val w = win.bmpWidth.toFloat()
         val h = win.bmpHeight.toFloat()
 
-        // Live typed preview bar
-        val pRect = RectF(16f, 66f, w - 16f, 114f)
+        val pRect = RectF(16f, 70f, w - 16f, 118f)
         c.drawRoundRect(pRect, 14f, 14f, previewBg)
         val shown = if (previewText.isEmpty()) "Type here & press SEARCH / GO..." else previewText.takeLast(44) + "|"
-        c.drawText(shown, 28f, 99f, previewTxt)
+        c.drawText(shown, 28f, 103f, previewTxt)
 
-        val top = 124f
-        val rowH = (h - top - 14f) / rows.size
+        val top = 128f
+        val bottom = h - 84f
+        val rowH = (bottom - top) / rows.size
+        val hPx = win.hoverU * w
+        val hPy = win.hoverV * h
 
         for (r in rows.indices) {
             val row = rows[r]
@@ -197,7 +197,12 @@ class KeyboardLogic(private val onKey: (String) -> Unit) {
                     top + (r + 1) * rowH - 4f
                 )
                 val label = row[col]
-                val p = if (label == "SEARCH / GO") accentBg else keyBg
+                val isHover = win.hoveredZone == "CONTENT" && rect.contains(hPx, hPy)
+                val p = when {
+                    isHover -> hoverBg
+                    label == "SEARCH / GO" -> accentBg
+                    else -> keyBg
+                }
                 c.drawRoundRect(rect, 12f, 12f, p)
                 c.drawText(label, rect.centerX(), rect.centerY() + 8f, keyTxt)
             }
@@ -208,9 +213,10 @@ class KeyboardLogic(private val onKey: (String) -> Unit) {
     fun onClick(win: XRWindow, u: Float, v: Float) {
         val px = u * win.bmpWidth
         val py = v * win.bmpHeight
-        val top = 124f
-        if (py < top) return
-        val rowH = (win.bmpHeight - top - 14f) / rows.size
+        val top = 128f
+        val bottom = win.bmpHeight - 84f
+        if (py < top || py > bottom) return
+        val rowH = (bottom - top) / rows.size
         val r = ((py - top) / rowH).toInt().coerceIn(0, rows.size - 1)
         val row = rows[r]
         val colW = (win.bmpWidth - 32f) / row.size
@@ -226,7 +232,7 @@ class BrowserOverlayRenderer {
     private val btnBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(185, 50, 110, 175) }
     private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 21f
+        textSize = 20f
         isFakeBoldText = true
     }
 
@@ -236,37 +242,38 @@ class BrowserOverlayRenderer {
         val w = win.bmpWidth.toFloat()
         val h = win.bmpHeight.toFloat()
 
-        // Toolbar row (y: 64..114)
-        // [◀] [↻] [URL...................] [▲] [▼] [🔍-] [🔍+] [⌨]
-        val backRect = RectF(14f, 64f, 64f, 112f)
-        val reloadRect = RectF(70f, 64f, 120f, 112f)
-        val urlRect = RectF(126f, 64f, w - 294f, 112f)
-        val scrollUpRect = RectF(w - 288f, 64f, w - 238f, 112f)
-        val scrollDnRect = RectF(w - 232f, 64f, w - 182f, 112f)
-        val zoomOutRect = RectF(w - 176f, 64f, w - 122f, 112f)
-        val zoomInRect = RectF(w - 116f, 64f, w - 62f, 112f)
-        val kbRect = RectF(w - 56f, 64f, w - 14f, 112f)
+        // Toolbar row (y: 66..114)
+        val backRect = RectF(14f, 66f, 62f, 114f)
+        val reloadRect = RectF(68f, 66f, 116f, 114f)
+        val ytRect = RectF(122f, 66f, 182f, 114f)
+        val urlRect = RectF(188f, 66f, w - 294f, 114f)
+        val scrollUpRect = RectF(w - 288f, 66f, w - 238f, 114f)
+        val scrollDnRect = RectF(w - 232f, 66f, w - 182f, 114f)
+        val zoomOutRect = RectF(w - 176f, 66f, w - 122f, 114f)
+        val zoomInRect = RectF(w - 116f, 66f, w - 62f, 114f)
+        val kbRect = RectF(w - 56f, 66f, w - 14f, 114f)
 
-        for (r in listOf(backRect, reloadRect, scrollUpRect, scrollDnRect, zoomOutRect, zoomInRect, kbRect)) {
+        for (r in listOf(backRect, reloadRect, ytRect, scrollUpRect, scrollDnRect, zoomOutRect, zoomInRect, kbRect)) {
             c.drawRoundRect(r, 12f, 12f, btnBg)
         }
         c.drawRoundRect(urlRect, 12f, 12f, barBg)
 
         txtPaint.textAlign = Paint.Align.CENTER
-        c.drawText("◀", backRect.centerX(), 95f, txtPaint)
-        c.drawText("↻", reloadRect.centerX(), 95f, txtPaint)
-        c.drawText("▲", scrollUpRect.centerX(), 95f, txtPaint)
-        c.drawText("▼", scrollDnRect.centerX(), 95f, txtPaint)
-        c.drawText("Z-", zoomOutRect.centerX(), 95f, txtPaint)
-        c.drawText("Z+", zoomInRect.centerX(), 95f, txtPaint)
-        c.drawText("⌨", kbRect.centerX(), 95f, txtPaint)
+        c.drawText("◀", backRect.centerX(), 97f, txtPaint)
+        c.drawText("↻", reloadRect.centerX(), 97f, txtPaint)
+        c.drawText("YT", ytRect.centerX(), 97f, txtPaint)
+        c.drawText("▲", scrollUpRect.centerX(), 97f, txtPaint)
+        c.drawText("▼", scrollDnRect.centerX(), 97f, txtPaint)
+        c.drawText("Z-", zoomOutRect.centerX(), 97f, txtPaint)
+        c.drawText("Z+", zoomInRect.centerX(), 97f, txtPaint)
+        c.drawText("⌨", kbRect.centerX(), 97f, txtPaint)
 
         txtPaint.textAlign = Paint.Align.LEFT
-        c.drawText("${currentUrl.take(24)} (${zoomPercent}%)", 136f, 95f, txtPaint)
+        c.drawText("${currentUrl.take(20)} (${zoomPercent}%)", 198f, 97f, txtPaint)
 
         if (webBitmap != null && !webBitmap.isRecycled) {
             val src = Rect(0, 0, webBitmap.width, webBitmap.height)
-            val dst = RectF(14f, 120f, w - 14f, h - 14f)
+            val dst = RectF(14f, 122f, w - 14f, h - 84f)
             c.drawBitmap(webBitmap, src, dst, null)
         } else {
             txtPaint.textAlign = Paint.Align.CENTER
@@ -291,14 +298,14 @@ class Gallery3DOverlayRenderer(private val model3D: Model3DRenderer) {
         val w = win.bmpWidth.toFloat()
         val h = win.bmpHeight.toFloat()
 
-        val infoRect = RectF(20f, 74f, w - 20f, 175f)
+        val infoRect = RectF(20f, 76f, w - 20f, 178f)
         c.drawRoundRect(infoRect, 18f, 18f, cardBg)
         val name = model3D.modelNames.getOrElse(model3D.activeModelIndex) { "3D Model" }
-        c.drawText("Active 3D Model: $name", w / 2f, 118f, txtPaint)
-        c.drawText("Displayed live in 3D space above!", w / 2f, 156f, txtPaint)
+        c.drawText("Active 3D Model: $name", w / 2f, 120f, txtPaint)
+        c.drawText("Displayed live in 3D space above!", w / 2f, 158f, txtPaint)
 
-        val prevRect = RectF(20f, 195f, w * 0.48f, h - 24f)
-        val nextRect = RectF(w * 0.52f, 195f, w - 20f, h - 24f)
+        val prevRect = RectF(20f, 198f, w * 0.48f, h - 88f)
+        val nextRect = RectF(w * 0.52f, 198f, w - 20f, h - 88f)
         c.drawRoundRect(prevRect, 18f, 18f, btnBg)
         c.drawRoundRect(nextRect, 18f, 18f, btnBg)
         c.drawText("◀ Previous 3D", prevRect.centerX(), prevRect.centerY() + 10f, txtPaint)
@@ -308,7 +315,7 @@ class Gallery3DOverlayRenderer(private val model3D: Model3DRenderer) {
 
     fun onClick(win: XRWindow, u: Float, v: Float) {
         val py = v * win.bmpHeight
-        if (py < 195f) return
+        if (py < 198f || py > win.bmpHeight - 88f) return
         if (u < 0.5f) {
             model3D.activeModelIndex = (model3D.activeModelIndex - 1 + model3D.modelNames.size) % model3D.modelNames.size
         } else {

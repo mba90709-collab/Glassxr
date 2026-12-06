@@ -19,7 +19,7 @@ data class TrackedHand(
     val isRight: Boolean,
     val pointerX: Float,   // -1..1
     val pointerY: Float,   // -1..1
-    val handScale: Float,  // apparent palm size (bigger = closer to camera)
+    val handScale: Float,  // apparent palm size
     val isPinching: Boolean,
     val pinchRatio: Float, // 0..1
     val isFistEdge: Boolean,
@@ -34,8 +34,11 @@ class HandTracker(
     private val mlExecutor = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
 
-    private var smallPixels: IntArray? = null
-    private var smallBitmap: Bitmap? = null
+    private var cropPixels: IntArray? = null
+    private var cropBitmap: Bitmap? = null
+
+    private var lastValidHands: List<TrackedHand> = emptyList()
+    private var lastValidTimeMs: Long = 0L
 
     @Volatile
     var statusText: String = "Init..."
@@ -57,7 +60,9 @@ class HandTracker(
     private val rightSmoother = HandSmoother()
 
     init {
-        handLandmarker = createLandmarker(context, Delegate.CPU)
+        // Try GPU delegate first for fast low-latency tracking, fall back cleanly to CPU
+        handLandmarker = createLandmarker(context, Delegate.GPU)
+            ?: createLandmarker(context, Delegate.CPU)
         statusText = if (handLandmarker != null) "Hands: 0" else "MP Init Failed"
     }
 
@@ -72,9 +77,9 @@ class HandTracker(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setNumHands(2)
-                .setMinHandDetectionConfidence(0.4f)
-                .setMinHandPresenceConfidence(0.4f)
-                .setMinTrackingConfidence(0.4f)
+                .setMinHandDetectionConfidence(0.28f)
+                .setMinHandPresenceConfidence(0.28f)
+                .setMinTrackingConfidence(0.25f)
                 .setResultListener { result, _ ->
                     processResult(result)
                     busy.set(false)
@@ -96,9 +101,15 @@ class HandTracker(
         try {
             val srcW = image.width
             val srcH = image.height
-            val step = (srcW / 240).coerceAtLeast(1)
-            val dstW = srcW / step
-            val dstH = srcH / step
+
+            // Focus on the central 84% of the ultrawide frame so hands appear larger & sharper to MediaPipe!
+            val cropW = (srcW * 0.84f).toInt()
+            val cropH = (srcH * 0.84f).toInt()
+            val startX = (srcW - cropW) / 2
+            val startY = (srcH - cropH) / 2
+
+            val dstW = 320
+            val dstH = (dstW * cropH / cropW.coerceAtLeast(1)).coerceIn(160, 260)
 
             val yPlane = image.planes[0]
             val uPlane = image.planes[1]
@@ -113,20 +124,20 @@ class HandTracker(
             val uvPixelStride = uPlane.pixelStride
 
             val total = dstW * dstH
-            var pixels = smallPixels
+            var pixels = cropPixels
             if (pixels == null || pixels.size != total) {
                 pixels = IntArray(total)
-                smallPixels = pixels
-                smallBitmap = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+                cropPixels = pixels
+                cropBitmap = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
             }
 
             var idx = 0
             for (dy in 0 until dstH) {
-                val sy = dy * step
+                val sy = startY + (dy * cropH) / dstH
                 val yRowOff = sy * yRowStride
                 val uvRowOff = (sy shr 1) * uvRowStride
                 for (dx in 0 until dstW) {
-                    val sx = dx * step
+                    val sx = startX + (dx * cropW) / dstW
                     val yVal = (yBuf.get(yRowOff + sx).toInt() and 0xFF) - 16
                     val uvCol = (sx shr 1) * uvPixelStride
                     val uVal = (uBuf.get(uvRowOff + uvCol).toInt() and 0xFF) - 128
@@ -145,7 +156,7 @@ class HandTracker(
                 }
             }
 
-            val bmp = smallBitmap!!
+            val bmp = cropBitmap!!
             bmp.setPixels(pixels, 0, dstW, 0, 0, dstW, dstH)
             val copyBmp = if (rotationDeg != 0) {
                 val m = AndroidMatrix().apply { postRotate(rotationDeg.toFloat()) }
@@ -186,7 +197,8 @@ class HandTracker(
             val wrist = lms[0]
             val middleMcp = lms[9]
 
-            val rawX = (((indexTip.x() - 0.05f) / 0.90f) * 2.0f - 1.0f).coerceIn(-1f, 1f)
+            // Map cropped 0..1 -> -1..1
+            val rawX = ((indexTip.x() - 0.5f) * 2.0f).coerceIn(-1f, 1f)
             val rawY = ((0.5f - indexTip.y()) * 2.0f).coerceIn(-1f, 1f)
 
             val rawScale = hypot(
@@ -201,20 +213,20 @@ class HandTracker(
                 smoother.initialized = true
             } else {
                 val dist = hypot((rawX - smoother.x).toDouble(), (rawY - smoother.y).toDouble()).toFloat()
-                val alpha = (0.28f + dist * 2.2f).coerceIn(0.28f, 0.85f)
+                val alpha = (0.24f + dist * 2.4f).coerceIn(0.24f, 0.85f)
                 smoother.x += alpha * (rawX - smoother.x)
                 smoother.y += alpha * (rawY - smoother.y)
-                smoother.scale += 0.22f * (rawScale - smoother.scale)
+                smoother.scale += 0.20f * (rawScale - smoother.scale)
             }
 
-            // Reliable Fist Detection: check if all 4 fingers (tips 8,12,16,20) are curled closer to wrist than PIP joints (6,10,14,18)
+            // Fist detection: all 4 fingertips curled toward wrist
             val tipIds = intArrayOf(8, 12, 16, 20)
             val pipIds = intArrayOf(6, 10, 14, 18)
             var curledCount = 0
             for (k in 0..3) {
                 val tipDist = hypot((lms[tipIds[k]].x() - wrist.x()).toDouble(), (lms[tipIds[k]].y() - wrist.y()).toDouble())
                 val pipDist = hypot((lms[pipIds[k]].x() - wrist.x()).toDouble(), (lms[pipIds[k]].y() - wrist.y()).toDouble())
-                if (tipDist < pipDist * 1.08) curledCount++
+                if (tipDist < pipDist * 1.12) curledCount++
             }
             val isFistNow = curledCount >= 4
 
@@ -225,9 +237,7 @@ class HandTracker(
                 smoother.fistFrames = 0
                 if (curledCount <= 1) {
                     smoother.openFrames++
-                    if (smoother.openFrames >= 3) {
-                        smoother.fistArmed = true
-                    }
+                    if (smoother.openFrames >= 3) smoother.fistArmed = true
                 }
             }
 
@@ -239,21 +249,21 @@ class HandTracker(
                 false
             }
 
-            // Pinch detection (suppressed when hand is a closed fist!)
+            // Generous, sticky pinch detection so drags & clicks never slip
             val pinchDist = hypot(
                 (thumbTip.x() - indexTip.x()).toDouble(),
                 (thumbTip.y() - indexTip.y()).toDouble()
             ).toFloat() / rawScale
 
-            val pinchThreshold = if (smoother.wasPinching) 0.50f else 0.36f
+            val pinchThreshold = if (smoother.wasPinching) 0.62f else 0.44f
             val isPinching = !isFistNow && (pinchDist < pinchThreshold)
             smoother.wasPinching = isPinching
-            val pinchRatio = if (isFistNow) 0f else (1.0f - (pinchDist - 0.30f) / 0.55f).coerceIn(0f, 1f)
+            val pinchRatio = if (isFistNow) 0f else (1.0f - (pinchDist - 0.35f) / 0.55f).coerceIn(0f, 1f)
 
             val joints = FloatArray(42)
             for (j in 0 until 21) {
-                joints[j * 2] = (((lms[j].x() - 0.05f) / 0.90f) * 2.0f - 1.0f).coerceIn(-1.2f, 1.2f)
-                joints[j * 2 + 1] = ((0.5f - lms[j].y()) * 2.0f).coerceIn(-1.2f, 1.2f)
+                joints[j * 2] = ((lms[j].x() - 0.5f) * 1.85f).coerceIn(-1.15f, 1.15f)
+                joints[j * 2 + 1] = ((0.5f - lms[j].y()) * 1.85f).coerceIn(-1.15f, 1.15f)
             }
 
             outHands.add(
@@ -270,12 +280,22 @@ class HandTracker(
             )
         }
 
-        if (outHands.isEmpty()) {
+        if (outHands.isNotEmpty()) {
+            lastValidHands = outHands
+            lastValidTimeMs = nowMs
+            statusText = "Hands: ${outHands.size}"
+            onHandsUpdated(outHands)
+        } else if (nowMs - lastValidTimeMs < 260L && lastValidHands.isNotEmpty()) {
+            // Grace period: prevent 1-2 frame drop from breaking pinch/drag!
+            val held = lastValidHands.map { it.copy(isFistEdge = false) }
+            onHandsUpdated(held)
+        } else {
             leftSmoother.initialized = false
             rightSmoother.initialized = false
+            lastValidHands = emptyList()
+            statusText = "Hands: 0"
+            onHandsUpdated(emptyList())
         }
-        statusText = "Hands: ${outHands.size}"
-        onHandsUpdated(outHands)
     }
 
     fun close() {
