@@ -25,6 +25,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Range
+import android.util.Size
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
@@ -60,6 +62,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var pendingSurfaceTexture: SurfaceTexture? = null
+    private var sensorOrientation = 90
 
     private val webCaptureRunnable = object : Runnable {
         override fun run() {
@@ -67,7 +70,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 webView.draw(webCanvas)
                 renderer.updateWebBitmap(webBitmap)
             }
-            mainHandler.postDelayed(this, 80)
+            mainHandler.postDelayed(this, 100)
         }
     }
 
@@ -79,8 +82,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         requestHighRefreshRate()
 
         handTracker = HandTracker(this) { hands ->
-            if (::renderer.isInitialized) renderer.handStatus = handTracker.statusText
             if (::renderer.isInitialized) {
+                renderer.handStatus = handTracker.statusText
                 renderer.updateHands(hands)
             }
         }
@@ -112,9 +115,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
             },
             onWebAction = { action, x, y, text ->
-                runOnUiThread {
-                    handleWebAction(action, x, y, text)
-                }
+                runOnUiThread { handleWebAction(action, x, y, text) }
             }
         )
 
@@ -130,7 +131,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             })
             setOnTouchListener { _, event ->
                 if (event.action == MotionEvent.ACTION_DOWN) {
-                    // Double-tap / tap screen to recenter or toggle taskbar
                     renderer.handleScreenTap(event.x / width.coerceAtLeast(1), event.y / height.coerceAtLeast(1))
                 }
                 true
@@ -173,12 +173,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             "BACKSPACE" -> {
                 webView.evaluateJavascript(
                     "(function(){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){el.value=el.value.slice(0,-1);el.dispatchEvent(new Event('input',{bubbles:true}));}})();",
-                    null
-                )
-            }
-            "ENTER" -> {
-                webView.evaluateJavascript(
-                    "(function(){var el=document.activeElement;if(el&&el.form){el.form.submit();}})();",
                     null
                 )
             }
@@ -261,6 +255,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         return bestId
     }
 
+    private fun computeMlRotation(): Int {
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_90
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+        val deviceDeg = when (rot) {
+            Surface.ROTATION_0 -> 0
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 90
+        }
+        return (sensorOrientation - deviceDeg + 360) % 360
+    }
+
     @SuppressLint("MissingPermission")
     private fun openUltrawideCamera(surfaceTexture: SurfaceTexture) {
         if (cameraDevice != null) return
@@ -270,26 +281,34 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         try {
             val chars = cm.getCameraCharacteristics(camId)
+            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
-            val mlSize = yuvSizes?.filter { it.width >= 320 && it.height >= 240 }
-                ?.minByOrNull { it.width * it.height }
-                ?: android.util.Size(640, 480)
 
-            surfaceTexture.setDefaultBufferSize(1280, 720)
+            val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)
+            val previewSize = previewSizes
+                ?.filter { it.width in 960..1920 && it.height in 540..1080 }
+                ?.minByOrNull { kotlin.math.abs(it.width - 1280) }
+                ?: Size(1280, 720)
+
+            val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
+            val mlSize = yuvSizes
+                ?.filter { it.width >= 320 && it.height >= 240 }
+                ?.minByOrNull { it.width * it.height }
+                ?: Size(640, 480)
+
+            val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            val bestFps: Range<Int>? = fpsRanges
+                ?.filter { it.upper >= 30 }
+                ?.maxWithOrNull(compareBy<Range<Int>> { it.upper }.thenBy { it.lower })
+
+            surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
             val previewSurface = Surface(surfaceTexture)
 
-            imageReader = ImageReader.newInstance(mlSize.width, mlSize.height, ImageFormat.YUV_420_888, 2).apply {
+            imageReader = ImageReader.newInstance(mlSize.width, mlSize.height, ImageFormat.YUV_420_888, 3).apply {
                 setOnImageAvailableListener({ reader ->
                     val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
                     try {
-                        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            display?.rotation ?: Surface.ROTATION_90
-                        } else {
-                            @Suppress("DEPRECATION")
-                            windowManager.defaultDisplay.rotation
-                        }
-                        handTracker.processYuvImage(img, rot == Surface.ROTATION_270)
+                        handTracker.submitYuvFrame(img, computeMlRotation())
                     } finally {
                         img.close()
                     }
@@ -305,6 +324,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             addTarget(previewSurface)
                             addTarget(mlSurface)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                            if (bestFps != null) {
+                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestFps)
+                            }
                         }
                         camera.createCaptureSession(
                             listOf(previewSurface, mlSurface),

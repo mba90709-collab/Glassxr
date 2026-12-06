@@ -16,11 +16,15 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
+import kotlin.math.asin
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.math.tan
 import kotlin.random.Random
 
@@ -38,10 +42,13 @@ class StereoRenderer(
     private var displayRotation = Surface.ROTATION_90
     private var yawOffsetDeg = 0f
     private var pendingRecenter = false
+    private var currentHeadYawDeg = 0f
 
     private val viewMatrix = FloatArray(16)
     private val projMatrix = FloatArray(16)
     private val viewProjMatrix = FloatArray(16)
+    private val mvpMatrix = FloatArray(16)
+    private val identityMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     private var currentHeadView = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
 
     private var surfaceWidth = 1
@@ -52,8 +59,7 @@ class StereoRenderer(
     private var cameraSurfaceTexture: SurfaceTexture? = null
     private var cameraProgram = 0
     private var cameraQuadBuffer: FloatBuffer? = null
-    @Volatile
-    private var frameAvailable = false
+    private val frameAvailable = AtomicBoolean(false)
 
     private var envProgram = 0
     private var envBuffer: FloatBuffer? = null
@@ -62,6 +68,12 @@ class StereoRenderer(
 
     private var quadProgram = 0
     private var overlayProgram = 0
+
+    // Reusable unit quad buffer (centered at 0,0,0, width=1, height=1) -> zero per-frame allocation!
+    private lateinit var unitQuadBuffer: FloatBuffer
+    private lateinit var boneOverlayBuffer: FloatBuffer
+    private lateinit var ringOverlayBuffer: FloatBuffer
+    private lateinit var dotOverlayBuffer: FloatBuffer
 
     // Status pill
     private var statusTexId = 0
@@ -72,7 +84,7 @@ class StereoRenderer(
     // 3D Models
     private val model3D = Model3DRenderer()
 
-    // Windows
+    // Windows positioned in Spherical Curved Space (yawDeg, pitchDeg, distance)
     private val calcLogic = CalculatorLogic()
     private val browserOverlay = BrowserOverlayRenderer()
     private val galleryOverlay = Gallery3DOverlayRenderer(model3D)
@@ -80,19 +92,21 @@ class StereoRenderer(
     private val keyboardLogic = KeyboardLogic { key -> handleVirtualKey(key) }
 
     private val windows = listOf(
-        XRWindow(AppType.BROWSER, "GlassBrowser", -0.58f, 0.22f, -2.0f, 1.30f, 0.90f).apply { isVisible = true },
-        XRWindow(AppType.CALCULATOR, "Calculator", 0.68f, 0.20f, -1.95f, 0.76f, 0.92f).apply { isVisible = true },
-        XRWindow(AppType.KEYBOARD, "Keyboard", 0.0f, -0.45f, -1.75f, 1.35f, 0.62f).apply { isVisible = false },
-        XRWindow(AppType.GALLERY_3D, "3D Spatial Gallery", 0.0f, -0.40f, -2.05f, 0.95f, 0.56f).apply { isVisible = false }
+        XRWindow(AppType.BROWSER, "GlassBrowser", -18f, 6f, 2.0f, 1.32f, 0.90f).apply { isVisible = true },
+        XRWindow(AppType.CALCULATOR, "Calculator", 22f, 5f, 2.0f, 0.78f, 0.92f).apply { isVisible = true },
+        XRWindow(AppType.KEYBOARD, "Keyboard", 0f, -15f, 1.85f, 1.35f, 0.62f).apply { isVisible = false },
+        XRWindow(AppType.GALLERY_3D, "3D Spatial Gallery", 0f, -12f, 2.05f, 0.96f, 0.56f).apply { isVisible = false }
     )
 
-    // Floating Taskbar
+    // Movable & Resizable Floating Taskbar (also in spherical space!)
     private var taskbarVisible = true
-    private var taskbarX = 0f
-    private var taskbarY = -0.80f
-    private var taskbarZ = -1.75f
+    private var taskbarYaw = 0f
+    private var taskbarPitch = -24f
+    private var taskbarDist = 1.80f
     private var taskbarScale = 1.0f
-    private val taskbarBitmap = Bitmap.createBitmap(780, 120, Bitmap.Config.ARGB_8888)
+    private val taskbarModelMatrix = FloatArray(16)
+    private val taskbarInvMatrix = FloatArray(16)
+    private val taskbarBitmap = Bitmap.createBitmap(820, 120, Bitmap.Config.ARGB_8888)
     private val taskbarCanvas = Canvas(taskbarBitmap)
     private var taskbarTexId = 0
     private var taskbarDirty = true
@@ -100,7 +114,9 @@ class StereoRenderer(
     @Volatile
     private var latestHands: List<TrackedHand> = emptyList()
     private var draggingWindow: XRWindow? = null
-    private var dragMode = "NONE"
+    private var dragMode = "NONE" // DRAG, RESIZE, TASKBAR
+    private var dragYawOffset = 0f
+    private var dragPitchOffset = 0f
     private var wasPinching = false
 
     @Volatile
@@ -127,6 +143,10 @@ class StereoRenderer(
         for (h in hands) {
             if (h.isFist) {
                 taskbarVisible = !taskbarVisible
+                if (taskbarVisible) {
+                    taskbarYaw = currentHeadYawDeg
+                    taskbarPitch = -24f
+                }
                 taskbarDirty = true
             }
         }
@@ -149,6 +169,7 @@ class StereoRenderer(
     fun handleScreenTap(normX: Float, normY: Float) {
         if (normY > 0.78f) {
             taskbarVisible = !taskbarVisible
+            if (taskbarVisible) taskbarYaw = currentHeadYawDeg
             taskbarDirty = true
         } else {
             pendingRecenter = true
@@ -182,6 +203,16 @@ class StereoRenderer(
         GLES30.glEnable(GLES30.GL_BLEND)
         GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
 
+        unitQuadBuffer = toFloatBuffer(floatArrayOf(
+            -0.5f,  0.5f, 0f, 0f, 0f,
+            -0.5f, -0.5f, 0f, 0f, 1f,
+             0.5f,  0.5f, 0f, 1f, 0f,
+             0.5f, -0.5f, 0f, 1f, 1f
+        ))
+        boneOverlayBuffer = allocFloatBuffer(handConnections.size * 4)
+        ringOverlayBuffer = allocFloatBuffer(24 * 2)
+        dotOverlayBuffer = allocFloatBuffer(2)
+
         initCameraPassthrough()
         initEnvironment()
         initQuadProgram()
@@ -213,12 +244,16 @@ class StereoRenderer(
         val dt = ((now - lastFrameTime) / 1_000_000_000f).coerceIn(0f, 0.05f)
         lastFrameTime = now
 
-        if (frameAvailable) {
-            cameraSurfaceTexture?.updateTexImage()
-            frameAvailable = false
+        if (frameAvailable.getAndSet(false)) {
+            try {
+                cameraSurfaceTexture?.updateTexImage()
+            } catch (_: Exception) {}
         }
 
         currentHeadView = computeHeadViewMatrix()
+        for (w in windows) w.updateTransform()
+        updateTaskbarTransform()
+
         model3D.step(dt)
         processHandInteractions(currentHeadView)
 
@@ -263,33 +298,43 @@ class StereoRenderer(
 
             val gal = windows.first { it.id == AppType.GALLERY_3D }
             if (gal.isVisible && !gal.isMinimized) {
-                model3D.draw(viewProjMatrix, gal.x, gal.y + 0.65f, gal.z + 0.1f)
+                val radYaw = Math.toRadians(gal.yawDeg.toDouble())
+                val radPitch = Math.toRadians((gal.pitchDeg + 18f).toDouble())
+                val gx = (gal.distance * cos(radPitch) * sin(radYaw)).toFloat()
+                val gy = (gal.distance * sin(radPitch)).toFloat()
+                val gz = (-gal.distance * cos(radPitch) * cos(radYaw)).toFloat()
+                model3D.draw(viewProjMatrix, gx, gy, gz)
             }
 
             for (w in windows) {
                 if (w.isVisible && !w.isMinimized) {
-                    drawTexturedQuad(viewProjMatrix, w.textureId, w.x, w.y, w.z, w.width, w.height)
+                    drawOrientedQuad(viewProjMatrix, w.modelMatrix, w.textureId, w.width, w.height)
                 }
             }
 
             if (taskbarVisible) {
-                drawTexturedQuad(
+                drawOrientedQuad(
                     viewProjMatrix,
+                    taskbarModelMatrix,
                     taskbarTexId,
-                    taskbarX,
-                    taskbarY,
-                    taskbarZ,
-                    1.35f * taskbarScale,
+                    1.40f * taskbarScale,
                     0.22f * taskbarScale
                 )
             }
 
-            // Status pill & Apple Vision Pro-style Hand Aura + Mouse Cursor
             GLES30.glDisable(GLES30.GL_DEPTH_TEST)
-            drawStatusPill(eye)
+            drawStatusPill()
             drawHandAuraAndCursor()
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         }
+    }
+
+    private fun updateTaskbarTransform() {
+        Matrix.setIdentityM(taskbarModelMatrix, 0)
+        Matrix.rotateM(taskbarModelMatrix, 0, -taskbarYaw, 0f, 1f, 0f)
+        Matrix.rotateM(taskbarModelMatrix, 0, taskbarPitch, 1f, 0f, 0f)
+        Matrix.translateM(taskbarModelMatrix, 0, 0f, 0f, -taskbarDist)
+        Matrix.invertM(taskbarInvMatrix, 0, taskbarModelMatrix, 0)
     }
 
     private fun computeHeadViewMatrix(): FloatArray {
@@ -314,12 +359,12 @@ class StereoRenderer(
         Matrix.multiplyMM(temp, 0, sensorWorldToDevice, 0, glWorldToSensorWorld, 0)
         Matrix.multiplyMM(headView, 0, deviceToGlCam, 0, temp, 0)
 
+        val invRaw = FloatArray(16)
+        Matrix.transposeM(invRaw, 0, headView, 0)
+        val rawYaw = Math.toDegrees(atan2((-invRaw[8]).toDouble(), invRaw[10].toDouble())).toFloat()
+
         if (pendingRecenter) {
-            val inv = FloatArray(16)
-            Matrix.transposeM(inv, 0, headView, 0)
-            val fx = -inv[8]
-            val fz = -inv[10]
-            yawOffsetDeg = Math.toDegrees(kotlin.math.atan2(fx.toDouble(), (-fz).toDouble())).toFloat()
+            yawOffsetDeg = rawYaw
             pendingRecenter = false
         }
 
@@ -328,103 +373,125 @@ class StereoRenderer(
         Matrix.rotateM(recenteredHead, 0, yawOffsetDeg, 0f, 1f, 0f)
         val finalHead = FloatArray(16)
         Matrix.multiplyMM(finalHead, 0, headView, 0, recenteredHead, 0)
+
+        val invFinal = FloatArray(16)
+        Matrix.transposeM(invFinal, 0, finalHead, 0)
+        currentHeadYawDeg = Math.toDegrees(atan2((-invFinal[8]).toDouble(), invFinal[10].toDouble())).toFloat()
         return finalHead
     }
 
-    // Raycast from View-Space NDC (pointerX, pointerY) against a world-space quad at z = quadZ
-    private fun projectPointerOntoWorldPlane(
-        pointerX: Float,
-        pointerY: Float,
-        headView: FloatArray,
-        planeZ: Float
-    ): Pair<Float, Float>? {
+    // Returns normalized world-space ray direction (dx, dy, dz) from NDC pointer (pointerX, pointerY)
+    private fun pointerToWorldRay(pointerX: Float, pointerY: Float, headView: FloatArray): FloatArray {
         val invHead = FloatArray(16)
-        Matrix.invertM(invHead, 0, headView, 0)
+        Matrix.transposeM(invHead, 0, headView, 0) // Pure rotation matrix -> transpose = inverse
 
         val eyeAspect = (surfaceWidth / 2f) / surfaceHeight.toFloat().coerceAtLeast(1f)
         val tanHalfFov = tan(Math.toRadians(78.0 / 2.0)).toFloat()
 
-        // Ray direction in View Space
         val vx = pointerX * eyeAspect * tanHalfFov
         val vy = pointerY * tanHalfFov
         val vz = -1.0f
 
-        // Ray origin in World Space = invHead * (0,0,0,1)
-        val ox = invHead[12]
-        val oy = invHead[13]
-        val oz = invHead[14]
-
-        // Ray direction in World Space = invHead * (vx,vy,vz,0)
         val dx = invHead[0] * vx + invHead[4] * vy + invHead[8] * vz
         val dy = invHead[1] * vx + invHead[5] * vy + invHead[9] * vz
         val dz = invHead[2] * vx + invHead[6] * vy + invHead[10] * vz
+        val len = sqrt((dx * dx + dy * dy + dz * dz).toDouble()).toFloat().coerceAtLeast(1e-5f)
+        return floatArrayOf(dx / len, dy / len, dz / len)
+    }
 
-        if (kotlin.math.abs(dz) < 1e-4f) return null
-        val t = (planeZ - oz) / dz
+    // Raycast origin=(0,0,0), dir=(dx,dy,dz) against an oriented quad using its inverse model matrix
+    private fun raycastQuad(rayDir: FloatArray, invModel: FloatArray, width: Float, height: Float): Pair<Float, Float>? {
+        val ox = invModel[12]
+        val oy = invModel[13]
+        val oz = invModel[14]
+
+        val lx = invModel[0] * rayDir[0] + invModel[4] * rayDir[1] + invModel[8] * rayDir[2]
+        val ly = invModel[1] * rayDir[0] + invModel[5] * rayDir[1] + invModel[9] * rayDir[2]
+        val lz = invModel[2] * rayDir[0] + invModel[6] * rayDir[1] + invModel[10] * rayDir[2]
+
+        if (kotlin.math.abs(lz) < 1e-4f) return null
+        val t = -oz / lz
         if (t <= 0f) return null
-        return (ox + t * dx) to (oy + t * dy)
+
+        val hx = ox + t * lx
+        val hy = oy + t * ly
+        if (hx in (-width * 0.5f)..(width * 0.5f) && hy in (-height * 0.5f)..(height * 0.5f)) {
+            val u = (hx + width * 0.5f) / width
+            val v = 1f - (hy + height * 0.5f) / height
+            return u to v
+        }
+        return null
     }
 
     private fun processHandInteractions(headView: FloatArray) {
-        val hands = latestHands
-        val primary = hands.firstOrNull() ?: run {
+        val primary = latestHands.firstOrNull() ?: run {
             wasPinching = false
             draggingWindow = null
             dragMode = "NONE"
             return
         }
 
+        val rayDir = pointerToWorldRay(primary.pointerX, primary.pointerY, headView)
+        val rayYaw = Math.toDegrees(atan2(rayDir[0].toDouble(), (-rayDir[2]).toDouble())).toFloat()
+        val rayPitch = Math.toDegrees(asin(rayDir[1].coerceIn(-0.85f, 0.85f).toDouble())).toFloat()
+
         if (primary.isPinching) {
             if (!wasPinching) {
-                // Check Taskbar
+                // 1. Check Taskbar
                 if (taskbarVisible) {
-                    val hit = projectPointerOntoWorldPlane(primary.pointerX, primary.pointerY, headView, taskbarZ)
+                    val hit = raycastQuad(rayDir, taskbarInvMatrix, 1.40f * taskbarScale, 0.22f * taskbarScale)
                     if (hit != null) {
-                        val (wx, wy) = hit
-                        val tw = 1.35f * taskbarScale
-                        val th = 0.22f * taskbarScale
-                        if (wx in (taskbarX - tw / 2)..(taskbarX + tw / 2) &&
-                            wy in (taskbarY - th / 2)..(taskbarY + th / 2)
-                        ) {
-                            val u = (wx - (taskbarX - tw / 2)) / tw
-                            handleTaskbarClick(u)
-                            wasPinching = true
-                            return
+                        val u = hit.first
+                        if (u < 0.12f) {
+                            dragMode = "TASKBAR"
+                            dragYawOffset = taskbarYaw - rayYaw
+                            dragPitchOffset = taskbarPitch - rayPitch
+                        } else {
+                            handleTaskbarClick((u - 0.12f) / 0.88f)
                         }
+                        wasPinching = true
+                        return
                     }
                 }
 
-                // Check visible Windows
+                // 2. Check visible Windows
                 for (w in windows.reversed()) {
                     if (!w.isVisible || w.isMinimized) continue
-                    val hit = projectPointerOntoWorldPlane(primary.pointerX, primary.pointerY, headView, w.z) ?: continue
-                    val (wx, wy) = hit
-                    if (wx in (w.x - w.width / 2)..(w.x + w.width / 2) &&
-                        wy in (w.y - w.height / 2)..(w.y + w.height / 2)
-                    ) {
-                        val u = (wx - (w.x - w.width / 2)) / w.width
-                        val v = 1f - (wy - (w.y - w.height / 2)) / w.height
-                        when (val act = w.hitTestAction(u, v)) {
-                            "CLOSE" -> { w.isVisible = false; taskbarDirty = true }
-                            "MIN" -> { w.isMinimized = true; taskbarDirty = true }
-                            "MAX" -> w.toggleMaximize()
-                            "DRAG", "RESIZE" -> { draggingWindow = w; dragMode = act }
-                            "CONTENT" -> dispatchWindowContentClick(w, u, v)
+                    val hit = raycastQuad(rayDir, w.invModelMatrix, w.width, w.height) ?: continue
+                    val (u, v) = hit
+                    when (val act = w.hitTestAction(u, v)) {
+                        "CLOSE" -> { w.isVisible = false; taskbarDirty = true }
+                        "MIN" -> { w.isMinimized = true; taskbarDirty = true }
+                        "MAX" -> w.toggleMaximize(currentHeadYawDeg)
+                        "DRAG" -> {
+                            draggingWindow = w
+                            dragMode = "DRAG"
+                            dragYawOffset = w.yawDeg - rayYaw
+                            dragPitchOffset = w.pitchDeg - rayPitch
                         }
-                        break
+                        "RESIZE" -> {
+                            draggingWindow = w
+                            dragMode = "RESIZE"
+                        }
+                        "CONTENT" -> dispatchWindowContentClick(w, u, v)
                     }
+                    break
                 }
-            } else if (draggingWindow != null) {
-                val w = draggingWindow!!
-                val hit = projectPointerOntoWorldPlane(primary.pointerX, primary.pointerY, headView, w.z)
-                if (hit != null) {
-                    val (wx, wy) = hit
+            } else {
+                // Continuous spherical drag / resize (stays at constant radius, always faces user!)
+                if (dragMode == "TASKBAR") {
+                    taskbarYaw = rayYaw + dragYawOffset
+                    taskbarPitch = (rayPitch + dragPitchOffset).coerceIn(-55f, 45f)
+                } else if (draggingWindow != null) {
+                    val w = draggingWindow!!
                     if (dragMode == "DRAG") {
-                        w.x = wx
-                        w.y = wy - w.height * 0.42f
+                        w.yawDeg = rayYaw + dragYawOffset
+                        w.pitchDeg = (rayPitch + dragPitchOffset).coerceIn(-55f, 55f)
                     } else if (dragMode == "RESIZE") {
-                        w.width = ((wx - w.x) * 2f).coerceIn(0.55f, 2.2f)
-                        w.height = ((w.y - wy) * 2f).coerceIn(0.45f, 1.5f)
+                        val dyaw = Math.toRadians((rayYaw - w.yawDeg).toDouble()).toFloat()
+                        val dpitch = Math.toRadians((w.pitchDeg - rayPitch).toDouble()).toFloat()
+                        w.width = (w.distance * kotlin.math.abs(dyaw) * 2f).coerceIn(0.60f, 2.2f)
+                        w.height = (w.distance * kotlin.math.abs(dpitch) * 2f).coerceIn(0.45f, 1.55f)
                     }
                 }
             }
@@ -453,8 +520,10 @@ class StereoRenderer(
         if (!w.isVisible) {
             w.isVisible = true
             w.isMinimized = false
+            w.yawDeg = currentHeadYawDeg
         } else if (w.isMinimized) {
             w.isMinimized = false
+            w.yawDeg = currentHeadYawDeg
         } else {
             w.isMinimized = true
         }
@@ -486,11 +555,12 @@ class StereoRenderer(
 
     private fun renderTaskbarBitmap() {
         taskbarBitmap.eraseColor(Color.TRANSPARENT)
-        val rect = RectF(4f, 4f, 776f, 116f)
+        val rect = RectF(4f, 4f, 816f, 116f)
         val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(190, 20, 34, 58) }
         val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE; strokeWidth = 3f; color = Color.argb(215, 110, 225, 255)
         }
+        val grip = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(175, 80, 140, 200) }
         val btn = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(165, 50, 95, 150) }
         val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE; textSize = 23f; isFakeBoldText = true; textAlign = Paint.Align.CENTER
@@ -499,10 +569,16 @@ class StereoRenderer(
         taskbarCanvas.drawRoundRect(rect, 32f, 32f, bg)
         taskbarCanvas.drawRoundRect(rect, 32f, 32f, border)
 
+        // Left drag handle (0..12%)
+        val gripRect = RectF(14f, 16f, 96f, 104f)
+        taskbarCanvas.drawRoundRect(gripRect, 20f, 20f, grip)
+        taskbarCanvas.drawText("✥", gripRect.centerX(), gripRect.centerY() + 9f, txt)
+
         val labels = listOf("🌐 Web", "🧮 Calc", "⌨ Keys", "🧊 3D", "➖", "➕")
-        val slotW = 756f / labels.size
+        val startX = 104f
+        val slotW = (804f - startX) / labels.size
         for (i in labels.indices) {
-            val r = RectF(12f + i * slotW + 5f, 16f, 12f + (i + 1) * slotW - 5f, 104f)
+            val r = RectF(startX + i * slotW + 4f, 16f, startX + (i + 1) * slotW - 4f, 104f)
             taskbarCanvas.drawRoundRect(r, 20f, 20f, btn)
             taskbarCanvas.drawText(labels[i], r.centerX(), r.centerY() + 8f, txt)
         }
@@ -529,10 +605,33 @@ class StereoRenderer(
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, statusBitmap, 0)
     }
 
-    private fun drawStatusPill(eye: Int) {
-        val identity = FloatArray(16)
-        Matrix.setIdentityM(identity, 0)
-        drawTexturedQuad(identity, statusTexId, 0f, 0.85f, 0f, 0.48f, 0.12f)
+    private fun drawStatusPill() {
+        val model = FloatArray(16)
+        Matrix.setIdentityM(model, 0)
+        Matrix.translateM(model, 0, 0f, 0.85f, 0f)
+        drawOrientedQuad(identityMatrix, model, statusTexId, 0.48f, 0.12f)
+    }
+
+    private fun drawOrientedQuad(vp: FloatArray, model: FloatArray, texId: Int, w: Float, h: Float) {
+        val scaled = FloatArray(16)
+        System.arraycopy(model, 0, scaled, 0, 16)
+        Matrix.scaleM(scaled, 0, w, h, 1f)
+        Matrix.multiplyMM(mvpMatrix, 0, vp, 0, scaled, 0)
+
+        GLES30.glUseProgram(quadProgram)
+        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(quadProgram, "uMVP"), 1, false, mvpMatrix, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+
+        unitQuadBuffer.position(0)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 20, unitQuadBuffer)
+        unitQuadBuffer.position(3)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 20, unitQuadBuffer)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glDisableVertexAttribArray(1)
     }
 
     private fun drawHandAuraAndCursor() {
@@ -541,61 +640,61 @@ class StereoRenderer(
 
         GLES30.glUseProgram(overlayProgram)
         val uCol = GLES30.glGetUniformLocation(overlayProgram, "uColor")
+        val aspect = (surfaceWidth / 2f) / surfaceHeight.toFloat().coerceAtLeast(1f)
 
         for (hand in hands) {
-            // 1. Soft translucent hand aura (thick glowing skeleton bones)
-            val boneVerts = mutableListOf<Float>()
+            boneOverlayBuffer.clear()
             for ((a, b) in handConnections) {
-                boneVerts.add(hand.joints[a * 2])
-                boneVerts.add(hand.joints[a * 2 + 1])
-                boneVerts.add(hand.joints[b * 2])
-                boneVerts.add(hand.joints[b * 2 + 1])
+                boneOverlayBuffer.put(hand.joints[a * 2])
+                boneOverlayBuffer.put(hand.joints[a * 2 + 1])
+                boneOverlayBuffer.put(hand.joints[b * 2])
+                boneOverlayBuffer.put(hand.joints[b * 2 + 1])
             }
-            val boneBuf = toFloatBuffer(boneVerts.toFloatArray())
+            boneOverlayBuffer.position(0)
+
             GLES30.glEnableVertexAttribArray(0)
-            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, boneBuf)
+            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, boneOverlayBuffer)
 
-            // Outer translucent aura glow
-            GLES30.glLineWidth(18f)
+            // Soft Vision Pro-style translucent aura
+            GLES30.glLineWidth(20f)
             if (hand.isRight) {
-                GLES30.glUniform4f(uCol, 0.25f, 0.85f, 1.0f, 0.26f)
+                GLES30.glUniform4f(uCol, 0.25f, 0.85f, 1.0f, 0.24f)
             } else {
-                GLES30.glUniform4f(uCol, 0.85f, 0.45f, 1.0f, 0.26f)
+                GLES30.glUniform4f(uCol, 0.85f, 0.45f, 1.0f, 0.24f)
             }
-            GLES30.glDrawArrays(GLES30.GL_LINES, 0, boneVerts.size / 2)
+            GLES30.glDrawArrays(GLES30.GL_LINES, 0, handConnections.size * 2)
 
-            // Inner crisp skeleton glow
             GLES30.glLineWidth(6f)
             if (hand.isRight) {
-                GLES30.glUniform4f(uCol, 0.55f, 0.95f, 1.0f, 0.65f)
+                GLES30.glUniform4f(uCol, 0.65f, 0.96f, 1.0f, 0.68f)
             } else {
-                GLES30.glUniform4f(uCol, 1.0f, 0.65f, 0.95f, 0.65f)
+                GLES30.glUniform4f(uCol, 1.0f, 0.70f, 0.96f, 0.68f)
             }
-            GLES30.glDrawArrays(GLES30.GL_LINES, 0, boneVerts.size / 2)
+            GLES30.glDrawArrays(GLES30.GL_LINES, 0, handConnections.size * 2)
 
-            // 2. Apple Vision Pro-style Mouse Cursor Ring at smoothed index pointer
-            val ringSteps = 24
-            val radius = if (hand.isPinching) 0.028f else 0.045f
-            val aspect = (surfaceWidth / 2f) / surfaceHeight.toFloat().coerceAtLeast(1f)
-            val ringVerts = FloatArray(ringSteps * 2)
-            for (k in 0 until ringSteps) {
-                val ang = (2.0 * PI * k / ringSteps).toFloat()
-                ringVerts[k * 2] = hand.pointerX + cos(ang) * (radius / aspect)
-                ringVerts[k * 2 + 1] = hand.pointerY + sin(ang) * radius
+            // Dynamic mouse cursor ring (shrinks smoothly as fingers pinch)
+            val radius = 0.050f - hand.pinchRatio * 0.025f
+            ringOverlayBuffer.clear()
+            for (k in 0 until 24) {
+                val ang = (2.0 * PI * k / 24).toFloat()
+                ringOverlayBuffer.put(hand.pointerX + cos(ang) * (radius / aspect))
+                ringOverlayBuffer.put(hand.pointerY + sin(ang) * radius)
             }
-            val ringBuf = toFloatBuffer(ringVerts)
-            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, ringBuf)
+            ringOverlayBuffer.position(0)
+            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, ringOverlayBuffer)
             GLES30.glLineWidth(5f)
             if (hand.isPinching) {
-                GLES30.glUniform4f(uCol, 0.2f, 1.0f, 0.45f, 0.95f)
+                GLES30.glUniform4f(uCol, 0.2f, 1.0f, 0.45f, 0.98f)
             } else {
-                GLES30.glUniform4f(uCol, 1.0f, 1.0f, 1.0f, 0.95f)
+                GLES30.glUniform4f(uCol, 1.0f, 1.0f, 1.0f, 0.92f)
             }
-            GLES30.glDrawArrays(GLES30.GL_LINE_LOOP, 0, ringSteps)
+            GLES30.glDrawArrays(GLES30.GL_LINE_LOOP, 0, 24)
 
-            // Center dot of mouse cursor
-            val dotBuf = toFloatBuffer(floatArrayOf(hand.pointerX, hand.pointerY))
-            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, dotBuf)
+            dotOverlayBuffer.clear()
+            dotOverlayBuffer.put(hand.pointerX)
+            dotOverlayBuffer.put(hand.pointerY)
+            dotOverlayBuffer.position(0)
+            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, dotOverlayBuffer)
             GLES30.glDrawArrays(GLES30.GL_POINTS, 0, 1)
 
             GLES30.glDisableVertexAttribArray(0)
@@ -620,7 +719,7 @@ class StereoRenderer(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
 
         cameraSurfaceTexture = SurfaceTexture(cameraTextureId).apply {
-            setOnFrameAvailableListener { frameAvailable = true }
+            setOnFrameAvailableListener({ frameAvailable.set(true) }, null)
         }
         onCameraSurfaceReady(cameraSurfaceTexture!!)
 
@@ -760,32 +859,6 @@ class StereoRenderer(
         quadProgram = buildProgram(vs, fs)
     }
 
-    private fun drawTexturedQuad(mvp: FloatArray, texId: Int, cx: Float, cy: Float, cz: Float, w: Float, h: Float) {
-        val hw = w * 0.5f
-        val hh = h * 0.5f
-        val quad = floatArrayOf(
-            cx - hw, cy + hh, cz, 0f, 0f,
-            cx - hw, cy - hh, cz, 0f, 1f,
-            cx + hw, cy + hh, cz, 1f, 0f,
-            cx + hw, cy - hh, cz, 1f, 1f
-        )
-        val buf = toFloatBuffer(quad)
-        GLES30.glUseProgram(quadProgram)
-        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(quadProgram, "uMVP"), 1, false, mvp, 0)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
-
-        buf.position(0)
-        GLES30.glEnableVertexAttribArray(0)
-        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 20, buf)
-        buf.position(3)
-        GLES30.glEnableVertexAttribArray(1)
-        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 20, buf)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-        GLES30.glDisableVertexAttribArray(0)
-        GLES30.glDisableVertexAttribArray(1)
-    }
-
     private fun initOverlayProgram() {
         val vs = """
             #version 300 es
@@ -805,14 +878,11 @@ class StereoRenderer(
         overlayProgram = buildProgram(vs, fs)
     }
 
+    private fun allocFloatBuffer(size: Int): FloatBuffer =
+        ByteBuffer.allocateDirect(size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+
     private fun toFloatBuffer(arr: FloatArray): FloatBuffer =
-        ByteBuffer.allocateDirect(arr.size * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-            .apply {
-                put(arr)
-                position(0)
-            }
+        allocFloatBuffer(arr.size).apply { put(arr); position(0) }
 
     private fun buildProgram(vsSrc: String, fsSrc: String): Int {
         val vs = GLES30.glCreateShader(GLES30.GL_VERTEX_SHADER).also {
