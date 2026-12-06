@@ -43,7 +43,6 @@ class CalculatorLogic {
         val w = win.bmpWidth.toFloat()
         val h = win.bmpHeight.toFloat()
 
-        // Display box
         val dispRect = RectF(24f, 74f, w - 24f, 160f)
         c.drawRoundRect(dispRect, 18f, 18f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(160, 10, 18, 32)
@@ -84,8 +83,7 @@ class CalculatorLogic {
         if (py < top) return
         val col = ((px - 24f) / ((win.bmpWidth - 48f) / 4f)).toInt().coerceIn(0, 3)
         val row = ((py - top) / ((win.bmpHeight - top - 24f) / 5f)).toInt().coerceIn(0, 4)
-        val label = buttons[row][col]
-        press(label)
+        press(buttons[row][col])
         render(win)
     }
 
@@ -148,19 +146,27 @@ class CalculatorLogic {
 }
 
 class KeyboardLogic(private val onKey: (String) -> Unit) {
+    var previewText: String = ""
+
     private val rows = listOf(
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
         listOf("a", "s", "d", "f", "g", "h", "j", "k", "l", "."),
-        listOf("z", "x", "c", "v", "b", "n", "m", "/", "⌫", "GO"),
-        listOf("https://", "SPACE", ".com", "SEARCH")
+        listOf("z", "x", "c", "v", "b", "n", "m", "/", "⌫", "CLEAR"),
+        listOf("https://", "SPACE", ".com", "SEARCH / GO")
     )
 
+    private val previewBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(175, 10, 18, 34) }
+    private val previewTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(160, 245, 255)
+        textSize = 26f
+        isFakeBoldText = true
+    }
     private val keyBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 50, 80, 125) }
-    private val accentBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(190, 45, 165, 220) }
+    private val accentBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 40, 175, 140) }
     private val keyTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 24f
+        textSize = 23f
         isFakeBoldText = true
         textAlign = Paint.Align.CENTER
     }
@@ -170,8 +176,15 @@ class KeyboardLogic(private val onKey: (String) -> Unit) {
         val c = win.canvas
         val w = win.bmpWidth.toFloat()
         val h = win.bmpHeight.toFloat()
-        val top = 70f
-        val rowH = (h - top - 16f) / rows.size
+
+        // Live typed preview bar
+        val pRect = RectF(16f, 66f, w - 16f, 114f)
+        c.drawRoundRect(pRect, 14f, 14f, previewBg)
+        val shown = if (previewText.isEmpty()) "Type here & press SEARCH / GO..." else previewText.takeLast(44) + "|"
+        c.drawText(shown, 28f, 99f, previewTxt)
+
+        val top = 124f
+        val rowH = (h - top - 14f) / rows.size
 
         for (r in rows.indices) {
             val row = rows[r]
@@ -184,9 +197,9 @@ class KeyboardLogic(private val onKey: (String) -> Unit) {
                     top + (r + 1) * rowH - 4f
                 )
                 val label = row[col]
-                val p = if (label == "GO" || label == "SEARCH") accentBg else keyBg
+                val p = if (label == "SEARCH / GO") accentBg else keyBg
                 c.drawRoundRect(rect, 12f, 12f, p)
-                c.drawText(label, rect.centerX(), rect.centerY() + 9f, keyTxt)
+                c.drawText(label, rect.centerX(), rect.centerY() + 8f, keyTxt)
             }
         }
         win.needsUpload = true
@@ -195,9 +208,9 @@ class KeyboardLogic(private val onKey: (String) -> Unit) {
     fun onClick(win: XRWindow, u: Float, v: Float) {
         val px = u * win.bmpWidth
         val py = v * win.bmpHeight
-        val top = 70f
+        val top = 124f
         if (py < top) return
-        val rowH = (win.bmpHeight - top - 16f) / rows.size
+        val rowH = (win.bmpHeight - top - 14f) / rows.size
         val r = ((py - top) / rowH).toInt().coerceIn(0, rows.size - 1)
         val row = rows[r]
         val colW = (win.bmpWidth - 32f) / row.size
@@ -208,11 +221,13 @@ class KeyboardLogic(private val onKey: (String) -> Unit) {
 
 class BrowserOverlayRenderer {
     var currentUrl = "https://www.google.com"
+    var zoomPercent = 75
     private val barBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(175, 20, 35, 60) }
     private val btnBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(185, 50, 110, 175) }
     private val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 22f
+        textSize = 21f
+        isFakeBoldText = true
     }
 
     fun render(win: XRWindow, webBitmap: Bitmap?) {
@@ -221,28 +236,37 @@ class BrowserOverlayRenderer {
         val w = win.bmpWidth.toFloat()
         val h = win.bmpHeight.toFloat()
 
-        // Address bar row (y: 66..118)
-        val backRect = RectF(16f, 66f, 76f, 114f)
-        val reloadRect = RectF(84f, 66f, 144f, 114f)
-        val urlRect = RectF(154f, 66f, w - 110f, 114f)
-        val kbRect = RectF(w - 100f, 66f, w - 16f, 114f)
+        // Toolbar row (y: 64..114)
+        // [◀] [↻] [URL...................] [▲] [▼] [🔍-] [🔍+] [⌨]
+        val backRect = RectF(14f, 64f, 64f, 112f)
+        val reloadRect = RectF(70f, 64f, 120f, 112f)
+        val urlRect = RectF(126f, 64f, w - 294f, 112f)
+        val scrollUpRect = RectF(w - 288f, 64f, w - 238f, 112f)
+        val scrollDnRect = RectF(w - 232f, 64f, w - 182f, 112f)
+        val zoomOutRect = RectF(w - 176f, 64f, w - 122f, 112f)
+        val zoomInRect = RectF(w - 116f, 64f, w - 62f, 112f)
+        val kbRect = RectF(w - 56f, 64f, w - 14f, 112f)
 
-        c.drawRoundRect(backRect, 12f, 12f, btnBg)
-        c.drawRoundRect(reloadRect, 12f, 12f, btnBg)
+        for (r in listOf(backRect, reloadRect, scrollUpRect, scrollDnRect, zoomOutRect, zoomInRect, kbRect)) {
+            c.drawRoundRect(r, 12f, 12f, btnBg)
+        }
         c.drawRoundRect(urlRect, 12f, 12f, barBg)
-        c.drawRoundRect(kbRect, 12f, 12f, btnBg)
 
         txtPaint.textAlign = Paint.Align.CENTER
-        c.drawText("◀", backRect.centerX(), 98f, txtPaint)
-        c.drawText("↻", reloadRect.centerX(), 98f, txtPaint)
-        c.drawText("⌨", kbRect.centerX(), 98f, txtPaint)
+        c.drawText("◀", backRect.centerX(), 95f, txtPaint)
+        c.drawText("↻", reloadRect.centerX(), 95f, txtPaint)
+        c.drawText("▲", scrollUpRect.centerX(), 95f, txtPaint)
+        c.drawText("▼", scrollDnRect.centerX(), 95f, txtPaint)
+        c.drawText("Z-", zoomOutRect.centerX(), 95f, txtPaint)
+        c.drawText("Z+", zoomInRect.centerX(), 95f, txtPaint)
+        c.drawText("⌨", kbRect.centerX(), 95f, txtPaint)
 
         txtPaint.textAlign = Paint.Align.LEFT
-        c.drawText(currentUrl.take(42), 168f, 98f, txtPaint)
+        c.drawText("${currentUrl.take(24)} (${zoomPercent}%)", 136f, 95f, txtPaint)
 
         if (webBitmap != null && !webBitmap.isRecycled) {
             val src = Rect(0, 0, webBitmap.width, webBitmap.height)
-            val dst = RectF(16f, 124f, w - 16f, h - 16f)
+            val dst = RectF(14f, 120f, w - 14f, h - 14f)
             c.drawBitmap(webBitmap, src, dst, null)
         } else {
             txtPaint.textAlign = Paint.Align.CENTER

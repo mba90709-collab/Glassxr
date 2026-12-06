@@ -34,12 +34,17 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+
+class NoSoftKeyboardWebView(context: Context) : WebView(context) {
+    override fun onCheckIsTextEditor(): Boolean = false
+}
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
 
@@ -49,10 +54,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var rotationSensor: Sensor? = null
 
     private lateinit var handTracker: HandTracker
-    private lateinit var webView: WebView
+    private lateinit var webView: NoSoftKeyboardWebView
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val webBitmap = Bitmap.createBitmap(800, 500, Bitmap.Config.ARGB_8888)
+    private val webBitmap = Bitmap.createBitmap(1024, 640, Bitmap.Config.ARGB_8888)
     private val webCanvas = Canvas(webBitmap)
+    private var currentZoomPercent = 75
 
     private val rotationMatrix = FloatArray(16)
 
@@ -90,9 +96,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         val root = FrameLayout(this)
 
-        webView = WebView(this).apply {
+        webView = NoSoftKeyboardWebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.textZoom = currentZoomPercent
+            setInitialScale(currentZoomPercent)
+            isFocusable = false
+            isFocusableInTouchMode = false
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     url?.let { renderer.onWebUrlChanged(it) }
@@ -100,7 +112,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             loadUrl("https://www.google.com")
         }
-        root.addView(webView, FrameLayout.LayoutParams(800, 500))
+        root.addView(webView, FrameLayout.LayoutParams(1024, 640))
 
         renderer = StereoRenderer(
             context = this,
@@ -155,24 +167,47 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun hideSoftKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+    }
+
     private fun handleWebAction(action: String, u: Float, v: Float, text: String) {
+        hideSoftKeyboard()
         when (action) {
             "BACK" -> if (webView.canGoBack()) webView.goBack()
             "RELOAD" -> webView.reload()
+            "ZOOM_IN" -> {
+                currentZoomPercent = (currentZoomPercent + 15).coerceAtMost(180)
+                webView.settings.textZoom = currentZoomPercent
+                webView.setInitialScale(currentZoomPercent)
+                renderer.onWebZoomChanged(currentZoomPercent)
+            }
+            "ZOOM_OUT" -> {
+                currentZoomPercent = (currentZoomPercent - 15).coerceAtLeast(45)
+                webView.settings.textZoom = currentZoomPercent
+                webView.setInitialScale(currentZoomPercent)
+                renderer.onWebZoomChanged(currentZoomPercent)
+            }
+            "SCROLL" -> {
+                val dy = (v * 420f).toInt()
+                webView.scrollBy(0, dy)
+            }
             "LOAD_URL" -> {
-                val url = if (text.startsWith("http")) text else "https://www.google.com/search?q=$text"
-                webView.loadUrl(url)
+                val trimmed = text.trim()
+                if (trimmed.isNotEmpty()) {
+                    val url = when {
+                        trimmed.startsWith("http://") || trimmed.startsWith("https://") -> trimmed
+                        trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
+                        else -> "https://www.google.com/search?q=${android.net.Uri.encode(trimmed)}"
+                    }
+                    webView.loadUrl(url)
+                }
             }
-            "TYPE" -> {
-                val escaped = text.replace("'", "\\'")
+            "SYNC_TEXT" -> {
+                val escaped = text.replace("\\", "\\\\").replace("'", "\\'")
                 webView.evaluateJavascript(
-                    "(function(){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){el.value+='$escaped';el.dispatchEvent(new Event('input',{bubbles:true}));}})();",
-                    null
-                )
-            }
-            "BACKSPACE" -> {
-                webView.evaluateJavascript(
-                    "(function(){var el=document.activeElement;if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){el.value=el.value.slice(0,-1);el.dispatchEvent(new Event('input',{bubbles:true}));}})();",
+                    "(function(){var el=document.activeElement;if(!el||(el.tagName!=='INPUT'&&el.tagName!=='TEXTAREA')){el=document.querySelector('textarea[name=q],input[name=q],input[type=search],input[type=text]');}if(el){el.value='$escaped';el.dispatchEvent(new Event('input',{bubbles:true}));}})();",
                     null
                 )
             }
@@ -182,6 +217,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 val now = SystemClock.uptimeMillis()
                 webView.dispatchTouchEvent(MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, px, py, 0))
                 webView.dispatchTouchEvent(MotionEvent.obtain(now, now + 30, MotionEvent.ACTION_UP, px, py, 0))
+                hideSoftKeyboard()
             }
         }
     }

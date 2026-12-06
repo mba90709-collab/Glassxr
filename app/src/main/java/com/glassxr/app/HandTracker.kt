@@ -17,11 +17,12 @@ import kotlin.math.hypot
 
 data class TrackedHand(
     val isRight: Boolean,
-    val pointerX: Float, // -1..1
-    val pointerY: Float, // -1..1
+    val pointerX: Float,   // -1..1
+    val pointerY: Float,   // -1..1
+    val handScale: Float,  // apparent palm size (bigger = closer to camera)
     val isPinching: Boolean,
-    val pinchRatio: Float, // 0..1 (higher = closer to pinch)
-    val isFist: Boolean,
+    val pinchRatio: Float, // 0..1
+    val isFistEdge: Boolean,
     val joints: FloatArray // 21 * 2 (-1..1)
 )
 
@@ -44,9 +45,12 @@ class HandTracker(
         var initialized = false
         var x = 0f
         var y = 0f
+        var scale = 0.18f
         var wasPinching = false
         var fistFrames = 0
-        var fistTriggered = false
+        var openFrames = 0
+        var fistArmed = true
+        var lastFistTime = 0L
     }
 
     private val leftSmoother = HandSmoother()
@@ -85,10 +89,6 @@ class HandTracker(
         }
     }
 
-    /**
-     * Called on cameraHandler: ultra-fast downsampled copy (~1ms) so Camera2 NEVER stalls.
-     * Actual MediaPipe inference runs on mlExecutor.
-     */
     fun submitYuvFrame(image: Image, rotationDeg: Int) {
         val landmarker = handLandmarker ?: return
         if (!busy.compareAndSet(false, true)) return
@@ -96,7 +96,6 @@ class HandTracker(
         try {
             val srcW = image.width
             val srcH = image.height
-            // Target ~240px width for fast, low-latency inference
             val step = (srcW / 240).coerceAtLeast(1)
             val dstW = srcW / step
             val dstH = srcH / step
@@ -172,6 +171,7 @@ class HandTracker(
         val landmarksList = result.landmarks()
         val handednessList = result.handedness()
         val outHands = ArrayList<TrackedHand>(2)
+        val nowMs = SystemClock.uptimeMillis()
 
         for (i in landmarksList.indices) {
             val lms = landmarksList[i]
@@ -186,56 +186,69 @@ class HandTracker(
             val wrist = lms[0]
             val middleMcp = lms[9]
 
-            // Exact alignment with camera passthrough (0.05..0.95 UV crop -> -1..1)
             val rawX = (((indexTip.x() - 0.05f) / 0.90f) * 2.0f - 1.0f).coerceIn(-1f, 1f)
             val rawY = ((0.5f - indexTip.y()) * 2.0f).coerceIn(-1f, 1f)
+
+            val rawScale = hypot(
+                (middleMcp.x() - wrist.x()).toDouble(),
+                (middleMcp.y() - wrist.y()).toDouble()
+            ).toFloat().coerceAtLeast(0.04f)
 
             if (!smoother.initialized) {
                 smoother.x = rawX
                 smoother.y = rawY
+                smoother.scale = rawScale
                 smoother.initialized = true
             } else {
-                // Adaptive velocity-based smoothing: fast response when moving, steady when aiming
                 val dist = hypot((rawX - smoother.x).toDouble(), (rawY - smoother.y).toDouble()).toFloat()
                 val alpha = (0.28f + dist * 2.2f).coerceIn(0.28f, 0.85f)
                 smoother.x += alpha * (rawX - smoother.x)
                 smoother.y += alpha * (rawY - smoother.y)
+                smoother.scale += 0.22f * (rawScale - smoother.scale)
             }
 
-            val handScale = hypot(
-                (middleMcp.x() - wrist.x()).toDouble(),
-                (middleMcp.y() - wrist.y()).toDouble()
-            ).toFloat().coerceAtLeast(0.05f)
-
-            val pinchDist = hypot(
-                (thumbTip.x() - indexTip.x()).toDouble(),
-                (thumbTip.y() - indexTip.y()).toDouble()
-            ).toFloat() / handScale
-
-            val pinchThreshold = if (smoother.wasPinching) 0.50f else 0.36f
-            val isPinching = pinchDist < pinchThreshold
-            smoother.wasPinching = isPinching
-            val pinchRatio = (1.0f - (pinchDist - 0.30f) / 0.55f).coerceIn(0f, 1f)
-
-            val palmX = (wrist.x() + middleMcp.x()) * 0.5f
-            val palmY = (wrist.y() + middleMcp.y()) * 0.5f
-            val tipIndices = intArrayOf(8, 12, 16, 20)
+            // Reliable Fist Detection: check if all 4 fingers (tips 8,12,16,20) are curled closer to wrist than PIP joints (6,10,14,18)
+            val tipIds = intArrayOf(8, 12, 16, 20)
+            val pipIds = intArrayOf(6, 10, 14, 18)
             var curledCount = 0
-            for (ti in tipIndices) {
-                val d = hypot((lms[ti].x() - palmX).toDouble(), (lms[ti].y() - palmY).toDouble()).toFloat() / handScale
-                if (d < 0.88f) curledCount++
+            for (k in 0..3) {
+                val tipDist = hypot((lms[tipIds[k]].x() - wrist.x()).toDouble(), (lms[tipIds[k]].y() - wrist.y()).toDouble())
+                val pipDist = hypot((lms[pipIds[k]].x() - wrist.x()).toDouble(), (lms[pipIds[k]].y() - wrist.y()).toDouble())
+                if (tipDist < pipDist * 1.08) curledCount++
             }
-            val rawFist = curledCount >= 4 && !isPinching
-            if (rawFist) smoother.fistFrames++ else {
+            val isFistNow = curledCount >= 4
+
+            if (isFistNow) {
+                smoother.fistFrames++
+                smoother.openFrames = 0
+            } else {
                 smoother.fistFrames = 0
-                smoother.fistTriggered = false
+                if (curledCount <= 1) {
+                    smoother.openFrames++
+                    if (smoother.openFrames >= 3) {
+                        smoother.fistArmed = true
+                    }
+                }
             }
-            val isFistEdge = if (smoother.fistFrames >= 4 && !smoother.fistTriggered) {
-                smoother.fistTriggered = true
+
+            val isFistEdge = if (smoother.fistFrames >= 3 && smoother.fistArmed && (nowMs - smoother.lastFistTime > 800L)) {
+                smoother.fistArmed = false
+                smoother.lastFistTime = nowMs
                 true
             } else {
                 false
             }
+
+            // Pinch detection (suppressed when hand is a closed fist!)
+            val pinchDist = hypot(
+                (thumbTip.x() - indexTip.x()).toDouble(),
+                (thumbTip.y() - indexTip.y()).toDouble()
+            ).toFloat() / rawScale
+
+            val pinchThreshold = if (smoother.wasPinching) 0.50f else 0.36f
+            val isPinching = !isFistNow && (pinchDist < pinchThreshold)
+            smoother.wasPinching = isPinching
+            val pinchRatio = if (isFistNow) 0f else (1.0f - (pinchDist - 0.30f) / 0.55f).coerceIn(0f, 1f)
 
             val joints = FloatArray(42)
             for (j in 0 until 21) {
@@ -248,9 +261,10 @@ class HandTracker(
                     isRight = isRight,
                     pointerX = smoother.x,
                     pointerY = smoother.y,
+                    handScale = smoother.scale,
                     isPinching = isPinching,
                     pinchRatio = pinchRatio,
-                    isFist = isFistEdge,
+                    isFistEdge = isFistEdge,
                     joints = joints
                 )
             )
