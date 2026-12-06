@@ -3,6 +3,8 @@ package com.glassxr.app
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioManager
+import android.os.BatteryManager
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -75,6 +77,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (::webView.isInitialized && ::renderer.isInitialized) {
                 try {
                     webView.draw(webCanvas)
+                    val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+                    val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 100
+                    renderer.batteryPercent = pct.coerceIn(0, 100)
                     renderer.updateWebBitmap(webBitmap)
                 } catch (_: Throwable) {}
             }
@@ -178,6 +183,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         hideSoftKeyboard()
         when (action) {
             "BACK" -> if (webView.canGoBack()) webView.goBack()
+            "VOL_UP" -> (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+            "VOL_DOWN" -> (getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
             "RELOAD" -> webView.reload()
             "ZOOM_IN" -> {
                 currentZoomPercent = (currentZoomPercent + 15).coerceAtMost(180)
@@ -441,6 +448,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (::renderer.isInitialized) renderer.release()
         handTracker.close()
     }
 
