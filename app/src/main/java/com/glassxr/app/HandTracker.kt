@@ -19,7 +19,7 @@ data class TrackedHand(
     val isRight: Boolean,
     val pointerX: Float,   // -1..1
     val pointerY: Float,   // -1..1
-    val handScale: Float,  // apparent palm size
+    val handScale: Float,  // apparent palm size (used for push/pull depth)
     val isPinching: Boolean,
     val pinchRatio: Float, // 0..1
     val isFistEdge: Boolean,
@@ -48,7 +48,7 @@ class HandTracker(
         var initialized = false
         var x = 0f
         var y = 0f
-        var scale = 0.18f
+        var scale = 0.16f
         var wasPinching = false
         var fistFrames = 0
         var openFrames = 0
@@ -60,26 +60,20 @@ class HandTracker(
     private val rightSmoother = HandSmoother()
 
     init {
-        // Try GPU delegate first for fast low-latency tracking, fall back cleanly to CPU
-        handLandmarker = createLandmarker(context, Delegate.GPU)
-            ?: createLandmarker(context, Delegate.CPU)
-        statusText = if (handLandmarker != null) "Hands: 0" else "MP Init Failed"
-    }
-
-    private fun createLandmarker(context: Context, delegate: Delegate): HandLandmarker? {
-        return try {
+        // Strictly Delegate.CPU on Galaxy A55 (Exynos 1480) to guarantee zero GPU stalls/freezes
+        handLandmarker = try {
             val baseOptions = BaseOptions.builder()
                 .setModelAssetPath("hand_landmarker.task")
-                .setDelegate(delegate)
+                .setDelegate(Delegate.CPU)
                 .build()
 
             val options = HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setNumHands(2)
-                .setMinHandDetectionConfidence(0.28f)
-                .setMinHandPresenceConfidence(0.28f)
-                .setMinTrackingConfidence(0.25f)
+                .setMinHandDetectionConfidence(0.30f)
+                .setMinHandPresenceConfidence(0.30f)
+                .setMinTrackingConfidence(0.28f)
                 .setResultListener { result, _ ->
                     processResult(result)
                     busy.set(false)
@@ -92,6 +86,7 @@ class HandTracker(
         } catch (_: Exception) {
             null
         }
+        statusText = if (handLandmarker != null) "No Hand" else "MP Error"
     }
 
     fun submitYuvFrame(image: Image, rotationDeg: Int) {
@@ -102,14 +97,9 @@ class HandTracker(
             val srcW = image.width
             val srcH = image.height
 
-            // Focus on the central 84% of the ultrawide frame so hands appear larger & sharper to MediaPipe!
-            val cropW = (srcW * 0.84f).toInt()
-            val cropH = (srcH * 0.84f).toInt()
-            val startX = (srcW - cropW) / 2
-            val startY = (srcH - cropH) / 2
-
-            val dstW = 320
-            val dstH = (dstW * cropH / cropW.coerceAtLeast(1)).coerceIn(160, 260)
+            // Fast 240px downsample covering full ultrawide view (including low resting hands!)
+            val dstW = 240
+            val dstH = (dstW * srcH / srcW.coerceAtLeast(1)).coerceIn(136, 200)
 
             val yPlane = image.planes[0]
             val uPlane = image.planes[1]
@@ -133,11 +123,11 @@ class HandTracker(
 
             var idx = 0
             for (dy in 0 until dstH) {
-                val sy = startY + (dy * cropH) / dstH
+                val sy = (dy * srcH) / dstH
                 val yRowOff = sy * yRowStride
                 val uvRowOff = (sy shr 1) * uvRowStride
                 for (dx in 0 until dstW) {
-                    val sx = startX + (dx * cropW) / dstW
+                    val sx = (dx * srcW) / dstW
                     val yVal = (yBuf.get(yRowOff + sx).toInt() and 0xFF) - 16
                     val uvCol = (sx shr 1) * uvPixelStride
                     val uVal = (uBuf.get(uvRowOff + uvCol).toInt() and 0xFF) - 128
@@ -197,14 +187,13 @@ class HandTracker(
             val wrist = lms[0]
             val middleMcp = lms[9]
 
-            // Map cropped 0..1 -> -1..1
             val rawX = ((indexTip.x() - 0.5f) * 2.0f).coerceIn(-1f, 1f)
             val rawY = ((0.5f - indexTip.y()) * 2.0f).coerceIn(-1f, 1f)
 
             val rawScale = hypot(
                 (middleMcp.x() - wrist.x()).toDouble(),
                 (middleMcp.y() - wrist.y()).toDouble()
-            ).toFloat().coerceAtLeast(0.04f)
+            ).toFloat().coerceAtLeast(0.035f)
 
             if (!smoother.initialized) {
                 smoother.x = rawX
@@ -213,13 +202,13 @@ class HandTracker(
                 smoother.initialized = true
             } else {
                 val dist = hypot((rawX - smoother.x).toDouble(), (rawY - smoother.y).toDouble()).toFloat()
-                val alpha = (0.24f + dist * 2.4f).coerceIn(0.24f, 0.85f)
+                val alpha = (0.28f + dist * 2.2f).coerceIn(0.28f, 0.85f)
                 smoother.x += alpha * (rawX - smoother.x)
                 smoother.y += alpha * (rawY - smoother.y)
-                smoother.scale += 0.20f * (rawScale - smoother.scale)
+                smoother.scale += 0.22f * (rawScale - smoother.scale)
             }
 
-            // Fist detection: all 4 fingertips curled toward wrist
+            // Fist detection: all 4 fingertips curled close to palm/wrist -> toggles visionOS Home Dock
             val tipIds = intArrayOf(8, 12, 16, 20)
             val pipIds = intArrayOf(6, 10, 14, 18)
             var curledCount = 0
@@ -241,7 +230,7 @@ class HandTracker(
                 }
             }
 
-            val isFistEdge = if (smoother.fistFrames >= 3 && smoother.fistArmed && (nowMs - smoother.lastFistTime > 800L)) {
+            val isFistEdge = if (smoother.fistFrames >= 3 && smoother.fistArmed && (nowMs - smoother.lastFistTime > 850L)) {
                 smoother.fistArmed = false
                 smoother.lastFistTime = nowMs
                 true
@@ -249,21 +238,21 @@ class HandTracker(
                 false
             }
 
-            // Generous, sticky pinch detection so drags & clicks never slip
+            // Sticky visionOS pinch detection (works effortlessly even when hand rests low)
             val pinchDist = hypot(
                 (thumbTip.x() - indexTip.x()).toDouble(),
                 (thumbTip.y() - indexTip.y()).toDouble()
             ).toFloat() / rawScale
 
-            val pinchThreshold = if (smoother.wasPinching) 0.62f else 0.44f
+            val pinchThreshold = if (smoother.wasPinching) 0.65f else 0.45f
             val isPinching = !isFistNow && (pinchDist < pinchThreshold)
             smoother.wasPinching = isPinching
             val pinchRatio = if (isFistNow) 0f else (1.0f - (pinchDist - 0.35f) / 0.55f).coerceIn(0f, 1f)
 
             val joints = FloatArray(42)
             for (j in 0 until 21) {
-                joints[j * 2] = ((lms[j].x() - 0.5f) * 1.85f).coerceIn(-1.15f, 1.15f)
-                joints[j * 2 + 1] = ((0.5f - lms[j].y()) * 1.85f).coerceIn(-1.15f, 1.15f)
+                joints[j * 2] = ((lms[j].x() - 0.5f) * 2.0f).coerceIn(-1.1f, 1.1f)
+                joints[j * 2 + 1] = ((0.5f - lms[j].y()) * 2.0f).coerceIn(-1.1f, 1.1f)
             }
 
             outHands.add(
@@ -283,17 +272,17 @@ class HandTracker(
         if (outHands.isNotEmpty()) {
             lastValidHands = outHands
             lastValidTimeMs = nowMs
-            statusText = "Hands: ${outHands.size}"
+            val pinchTag = if (outHands.any { it.isPinching }) "Pinch" else "Hand OK"
+            statusText = pinchTag
             onHandsUpdated(outHands)
-        } else if (nowMs - lastValidTimeMs < 260L && lastValidHands.isNotEmpty()) {
-            // Grace period: prevent 1-2 frame drop from breaking pinch/drag!
+        } else if (nowMs - lastValidTimeMs < 240L && lastValidHands.isNotEmpty()) {
             val held = lastValidHands.map { it.copy(isFistEdge = false) }
             onHandsUpdated(held)
         } else {
             leftSmoother.initialized = false
             rightSmoother.initialized = false
             lastValidHands = emptyList()
-            statusText = "Hands: 0"
+            statusText = "No Hand"
             onHandsUpdated(emptyList())
         }
     }

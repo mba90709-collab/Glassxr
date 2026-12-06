@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
@@ -36,10 +38,10 @@ class StereoRenderer(
 ) : GLSurfaceView.Renderer {
 
     @Volatile
-    var handStatus: String = "Hands: 0"
+    var handStatus: String = "No Hand"
 
-    // Vision Pro "Look + Low-Hand Wand" mode (true = ergonomic Vision Pro gaze+wand; false = direct hand ray)
-    private var visionProMode = true
+    // Authentic visionOS defaults: clean real-world passthrough (optional Space Environment toggle in Dock)
+    private var spaceEnvironmentOn = false
 
     private val rawHeadMatrix = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
     @Volatile
@@ -59,7 +61,7 @@ class StereoRenderer(
     private var surfaceHeight = 1
     private var lastFrameTime = System.nanoTime()
 
-    // Cardboard Offscreen Stereo FBO + Barrel Distortion
+    // Cardboard Offscreen Stereo FBO + Barrel Distortion (Zero Double Vision)
     private val fboSize = 1024
     private var eyeFboId = 0
     private var eyeColorTexId = 0
@@ -77,7 +79,6 @@ class StereoRenderer(
 
     private var envProgram = 0
     private var envBuffer: FloatBuffer? = null
-    private var envGridCount = 0
     private var envStarCount = 0
 
     private var quadProgram = 0
@@ -85,17 +86,15 @@ class StereoRenderer(
 
     private lateinit var unitQuadBuffer: FloatBuffer
     private lateinit var boneOverlayBuffer: FloatBuffer
-    private lateinit var wandOverlayBuffer: FloatBuffer
     private lateinit var ringOverlayBuffer: FloatBuffer
     private lateinit var dotOverlayBuffer: FloatBuffer
 
     private var statusTexId = 0
-    private val statusBitmap = Bitmap.createBitmap(440, 64, Bitmap.Config.ARGB_8888)
+    private val statusBitmap = Bitmap.createBitmap(440, 56, Bitmap.Config.ARGB_8888)
     private val statusCanvas = Canvas(statusBitmap)
     private var lastStatusText = ""
 
     private val model3D = Model3DRenderer()
-
     private val calcLogic = CalculatorLogic()
     private val browserOverlay = BrowserOverlayRenderer()
     private val galleryOverlay = Gallery3DOverlayRenderer(model3D)
@@ -103,45 +102,38 @@ class StereoRenderer(
     private val keyboardLogic = KeyboardLogic { key -> handleVirtualKey(key) }
 
     private val windows = listOf(
-        XRWindow(AppType.BROWSER, "GlassBrowser", -18f, 6f, 2.0f, 1.38f, 0.94f).apply { isVisible = true },
-        XRWindow(AppType.CALCULATOR, "Calculator", 22f, 5f, 2.0f, 0.80f, 0.95f).apply { isVisible = true },
-        XRWindow(AppType.KEYBOARD, "Keyboard", 0f, -15f, 1.85f, 1.42f, 0.72f).apply { isVisible = false },
-        XRWindow(AppType.GALLERY_3D, "3D Spatial Gallery", 0f, -12f, 2.05f, 0.98f, 0.60f).apply { isVisible = false }
+        XRWindow(AppType.BROWSER, "Safari", -16f, 5f, 2.05f, 1.48f, 1.06f).apply { isVisible = true },
+        XRWindow(AppType.CALCULATOR, "Calculator", 22f, 5f, 2.05f, 0.84f, 1.04f).apply { isVisible = true },
+        XRWindow(AppType.KEYBOARD, "Keyboard", 0f, -15f, 1.85f, 1.44f, 0.78f).apply { isVisible = false },
+        XRWindow(AppType.GALLERY_3D, "Spatial 3D", 0f, -10f, 2.05f, 1.02f, 0.66f).apply { isVisible = false }
     )
 
-    // Floating Taskbar
-    private var taskbarVisible = true
-    private var taskbarYaw = 0f
-    private var taskbarPitch = -24f
-    private var taskbarDist = 1.80f
-    private var taskbarScale = 1.0f
-    private var hoveredTaskbarSlot = -1
-    private val taskbarModelMatrix = FloatArray(16)
-    private val taskbarInvMatrix = FloatArray(16)
-    private val taskbarBitmap = Bitmap.createBitmap(1040, 120, Bitmap.Config.ARGB_8888)
-    private val taskbarCanvas = Canvas(taskbarBitmap)
-    private var taskbarTexId = 0
-    private var taskbarDirty = true
-
-    // Active pointer in View-Space NDC (driven by Vision Pro Gaze + Low-Hand Wand OR Direct Hand)
-    private var cursorX = 0f
-    private var cursorY = 0f
-    private var cursorIsPinching = false
-    private var cursorPinchRatio = 0f
+    // Authentic Apple visionOS Floating Home Dock (toggled by making a Fist!)
+    private var dockVisible = true
+    private var dockYaw = 0f
+    private var dockPitch = -24f
+    private var dockDist = 1.78f
+    private var hoveredDockSlot = -1
+    private val dockModelMatrix = FloatArray(16)
+    private val dockInvMatrix = FloatArray(16)
+    private val dockBitmap = Bitmap.createBitmap(980, 168, Bitmap.Config.ARGB_8888)
+    private val dockCanvas = Canvas(dockBitmap)
+    private var dockTexId = 0
+    private var dockDirty = true
 
     @Volatile
     private var latestHands: List<TrackedHand> = emptyList()
     private var draggingWindow: XRWindow? = null
-    private var dragMode = "NONE" // DRAG, RESIZE, TASKBAR, WEB_SCROLL
+    private var dragMode = "NONE" // DRAG, RESIZE, WEB_SCROLL
     private var dragYawOffset = 0f
     private var dragPitchOffset = 0f
-    private var dragStartHandScale = 0.18f
+    private var dragStartHandScale = 0.16f
     private var dragStartDist = 2.0f
-    private var resizeStartW = 1.3f
-    private var resizeStartH = 0.9f
+    private var resizeStartW = 1.4f
+    private var resizeStartH = 1.0f
     private var resizeStartYaw = 0f
     private var resizeStartPitch = 0f
-    private var webScrollLastY = 0f
+    private var webScrollLastPitch = 0f
     private var webScrollMoved = false
     private var webClickU = 0f
     private var webClickV = 0f
@@ -170,12 +162,12 @@ class StereoRenderer(
         latestHands = hands
         for (h in hands) {
             if (h.isFistEdge) {
-                taskbarVisible = !taskbarVisible
-                if (taskbarVisible) {
-                    taskbarYaw = currentHeadYawDeg
-                    taskbarPitch = -24f
+                dockVisible = !dockVisible
+                if (dockVisible) {
+                    dockYaw = currentHeadYawDeg
+                    dockPitch = -24f
                 }
-                taskbarDirty = true
+                dockDirty = true
             }
         }
     }
@@ -202,9 +194,9 @@ class StereoRenderer(
 
     fun handleScreenTap(normX: Float, normY: Float) {
         if (normY > 0.78f) {
-            taskbarVisible = !taskbarVisible
-            if (taskbarVisible) taskbarYaw = currentHeadYawDeg
-            taskbarDirty = true
+            dockVisible = !dockVisible
+            if (dockVisible) dockYaw = currentHeadYawDeg
+            dockDirty = true
         } else {
             pendingRecenter = true
         }
@@ -212,7 +204,7 @@ class StereoRenderer(
 
     private fun handleVirtualKey(key: String) {
         when (key) {
-            "SEARCH / GO" -> onWebAction("LOAD_URL", 0f, 0f, typedBuffer)
+            "Search" -> onWebAction("LOAD_URL", 0f, 0f, typedBuffer)
             "CLR" -> { typedBuffer = ""; onWebAction("SYNC_TEXT", 0f, 0f, "") }
             "⌫" -> {
                 if (typedBuffer.isNotEmpty()) typedBuffer = typedBuffer.dropLast(1)
@@ -255,24 +247,23 @@ class StereoRenderer(
              1f, -1f, 1f, 0f
         ))
         boneOverlayBuffer = allocFloatBuffer(handConnections.size * 4)
-        wandOverlayBuffer = allocFloatBuffer(4)
-        ringOverlayBuffer = allocFloatBuffer(24 * 2)
+        ringOverlayBuffer = allocFloatBuffer(28 * 2)
         dotOverlayBuffer = allocFloatBuffer(2)
 
         initEyeFbo()
         initDistortionProgram()
         initCameraPassthrough()
-        initEnvironment()
+        initStarfield()
         initQuadProgram()
         initOverlayProgram()
         model3D.init()
 
         for (w in windows) w.textureId = createTexture()
-        taskbarTexId = createTexture()
+        dockTexId = createTexture()
         statusTexId = createTexture()
 
         rerenderAllWindows()
-        renderTaskbarBitmap()
+        renderDockBitmap()
         renderStatusPill()
     }
 
@@ -306,17 +297,16 @@ class StereoRenderer(
 
         currentHeadView = computeHeadViewMatrix()
         for (w in windows) w.updateTransform()
-        updateTaskbarTransform()
+        updateDockTransform()
 
         model3D.step(dt)
-        processPointerAndInteractions(currentHeadView)
+        processGazeAndPinch(currentHeadView)
 
-        if (taskbarDirty) {
-            renderTaskbarBitmap()
-            taskbarDirty = false
+        if (dockDirty) {
+            renderDockBitmap()
+            dockDirty = false
         }
-        val modeTag = if (visionProMode) "VP-Wand" else "HandRay"
-        val fullStatus = "$handStatus | $modeTag | IPD:${lensSpacingMm.toInt()}mm"
+        val fullStatus = "visionOS · $handStatus · IPD ${lensSpacingMm.toInt()}mm"
         if (fullStatus != lastStatusText) {
             renderStatusPill(fullStatus)
             lastStatusText = fullStatus
@@ -345,11 +335,13 @@ class StereoRenderer(
         for (eye in 0..1) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, eyeFboId)
             GLES30.glViewport(0, 0, fboSize, fboSize)
-            GLES30.glClearColor(0.02f, 0.04f, 0.08f, 1.0f)
+            GLES30.glClearColor(0.02f, 0.03f, 0.06f, 1.0f)
             GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
             GLES30.glDisable(GLES30.GL_DEPTH_TEST)
-            drawCameraBackground()
+            if (!spaceEnvironmentOn) {
+                drawCameraBackground()
+            }
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
 
             val eyeOffset = if (eye == 0) ipdHalf else -ipdHalf
@@ -360,7 +352,9 @@ class StereoRenderer(
             Matrix.multiplyMM(viewMatrix, 0, eyeTrans, 0, currentHeadView, 0)
             Matrix.multiplyMM(viewProjMatrix, 0, projMatrix, 0, viewMatrix, 0)
 
-            drawEnvironment(viewProjMatrix)
+            if (spaceEnvironmentOn) {
+                drawStarfield(viewProjMatrix)
+            }
 
             val gal = windows.first { it.id == AppType.GALLERY_3D }
             if (gal.isVisible && !gal.isMinimized) {
@@ -378,19 +372,13 @@ class StereoRenderer(
                 }
             }
 
-            if (taskbarVisible) {
-                drawOrientedQuad(
-                    viewProjMatrix,
-                    taskbarModelMatrix,
-                    taskbarTexId,
-                    1.62f * taskbarScale,
-                    0.22f * taskbarScale
-                )
+            if (dockVisible) {
+                drawOrientedQuad(viewProjMatrix, dockModelMatrix, dockTexId, 1.48f, 0.25f)
             }
 
             GLES30.glDisable(GLES30.GL_DEPTH_TEST)
             drawStatusPill()
-            drawHandAuraWandAndCursor()
+            drawHandHaloAndGazeReticle()
             GLES30.glEnable(GLES30.GL_DEPTH_TEST)
 
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
@@ -403,71 +391,49 @@ class StereoRenderer(
         }
     }
 
-    private fun processPointerAndInteractions(headView: FloatArray) {
+    // Pure Apple visionOS Gaze-and-Pinch:
+    // Look at anything (0-lag center gaze ray) -> it highlights; Pinch your fingers comfortably low -> click/drag/resize/scroll!
+    private fun processGazeAndPinch(headView: FloatArray) {
         val primary = latestHands.firstOrNull()
+        val isPinching = primary?.isPinching == true
 
-        // Apple Vision Pro "Look + Low-Hand Wand" Control:
-        // Keep your hand comfortably LOW; look where you want, and fine-aim with your hand like a wand/mouse!
-        if (visionProMode) {
-            if (primary != null) {
-                // Hand held low (pointerY around -0.45) maps comfortably to the center of your view!
-                val targetX = (primary.pointerX * 0.42f).coerceIn(-0.65f, 0.65f)
-                val targetY = ((primary.pointerY + 0.42f) * 0.45f).coerceIn(-0.65f, 0.65f)
-                cursorX += 0.35f * (targetX - cursorX)
-                cursorY += 0.35f * (targetY - cursorY)
-                cursorIsPinching = primary.isPinching
-                cursorPinchRatio = primary.pinchRatio
-            } else {
-                cursorX += 0.15f * (0f - cursorX)
-                cursorY += 0.15f * (0f - cursorY)
-                cursorIsPinching = false
-                cursorPinchRatio = 0f
-            }
-        } else {
-            if (primary != null) {
-                cursorX = primary.pointerX
-                cursorY = primary.pointerY
-                cursorIsPinching = primary.isPinching
-                cursorPinchRatio = primary.pinchRatio
-            } else {
-                cursorIsPinching = false
-                cursorPinchRatio = 0f
-            }
-        }
-
-        val rayDir = pointerToWorldRay(cursorX, cursorY, headView)
+        // 0-Lag Center Gaze Ray (identical to Vision Pro eye-gaze aiming, rock steady at 120Hz)
+        val rayDir = pointerToWorldRay(0f, 0f, headView)
         val rayYaw = Math.toDegrees(atan2(rayDir[0].toDouble(), (-rayDir[2]).toDouble())).toFloat()
         val rayPitch = Math.toDegrees(asin(rayDir[1].coerceIn(-0.85f, 0.85f).toDouble())).toFloat()
 
-        // --- Live Hover Detection (always active so user sees exact target before pinching!) ---
-        var newTaskbarHover = -1
-        if (taskbarVisible && dragMode == "NONE") {
-            val tbHit = raycastQuad(rayDir, taskbarInvMatrix, 1.62f * taskbarScale, 0.22f * taskbarScale)
-            if (tbHit != null) {
-                val u = tbHit.first
-                newTaskbarHover = if (u < 0.10f) 0 else 1 + (((u - 0.10f) / 0.90f) * 9f).toInt().coerceIn(0, 8)
+        // 1. Live Hover on visionOS Floating Dock
+        var newDockHover = -1
+        if (dockVisible && dragMode == "NONE") {
+            val hit = raycastQuad(rayDir, dockInvMatrix, 1.48f, 0.25f)
+            if (hit != null) {
+                newDockHover = (hit.first * 7f).toInt().coerceIn(0, 6)
             }
         }
-        if (newTaskbarHover != hoveredTaskbarSlot) {
-            hoveredTaskbarSlot = newTaskbarHover
-            taskbarDirty = true
+        if (newDockHover != hoveredDockSlot) {
+            hoveredDockSlot = newDockHover
+            dockDirty = true
         }
 
+        // 2. Live Hover on visionOS Windows
         var hitWindow: XRWindow? = null
         var hitU = -1f
         var hitV = -1f
         var hitZone = "NONE"
 
-        if (newTaskbarHover == -1 && dragMode == "NONE") {
+        if (newDockHover == -1 && dragMode == "NONE") {
             for (w in windows.reversed()) {
                 if (!w.isVisible || w.isMinimized) continue
                 val h = raycastQuad(rayDir, w.invModelMatrix, w.width, w.height)
                 if (h != null) {
-                    hitWindow = w
-                    hitU = h.first
-                    hitV = h.second
-                    hitZone = w.hitTestAction(hitU, hitV)
-                    break
+                    val zone = w.hitTestAction(h.first, h.second)
+                    if (zone != "NONE") {
+                        hitWindow = w
+                        hitU = h.first
+                        hitV = h.second
+                        hitZone = zone
+                        break
+                    }
                 }
             }
         }
@@ -477,8 +443,7 @@ class StereoRenderer(
             val desiredActive = if (w == draggingWindow && (dragMode == "DRAG" || dragMode == "RESIZE")) dragMode else "NONE"
             val needRefresh = (w.hoveredZone != desiredHover) ||
                 (w.activeZone != desiredActive) ||
-                (w == hitWindow && (w.id == AppType.CALCULATOR || w.id == AppType.KEYBOARD) &&
-                    (abs(w.hoverU - hitU) > 0.03f || abs(w.hoverV - hitV) > 0.03f))
+                (w == hitWindow && (abs(w.hoverU - hitU) > 0.025f || abs(w.hoverV - hitV) > 0.025f))
 
             w.hoveredZone = desiredHover
             w.activeZone = desiredActive
@@ -489,24 +454,16 @@ class StereoRenderer(
             if (needRefresh) rerenderWindow(w)
         }
 
-        // --- Pinch Click / Drag / Resize / Scroll ---
+        // 3. Pinch Actions
         if (primary == null) {
             finishPinch()
             return
         }
 
-        if (cursorIsPinching) {
+        if (isPinching) {
             if (!wasPinching) {
-                if (taskbarVisible && newTaskbarHover != -1) {
-                    if (newTaskbarHover == 0) {
-                        dragMode = "TASKBAR"
-                        dragYawOffset = taskbarYaw - rayYaw
-                        dragPitchOffset = taskbarPitch - rayPitch
-                        dragStartHandScale = primary.handScale
-                        dragStartDist = taskbarDist
-                    } else {
-                        handleTaskbarClick(newTaskbarHover - 1)
-                    }
+                if (dockVisible && newDockHover != -1) {
+                    handleDockClick(newDockHover)
                     wasPinching = true
                     return
                 }
@@ -514,8 +471,7 @@ class StereoRenderer(
                 val w = hitWindow
                 if (w != null) {
                     when (hitZone) {
-                        "CLOSE" -> { w.isVisible = false; taskbarDirty = true }
-                        "MIN" -> { w.isMinimized = true; taskbarDirty = true }
+                        "CLOSE" -> { w.isVisible = false; dockDirty = true }
                         "MAX" -> w.toggleMaximize(currentHeadYawDeg)
                         "DRAG" -> {
                             draggingWindow = w
@@ -538,15 +494,15 @@ class StereoRenderer(
                             rerenderWindow(w)
                         }
                         "CONTENT" -> {
-                            if (w.id == AppType.BROWSER && (hitV * w.bmpHeight) > 122f && (hitV * w.bmpHeight) < (w.bmpHeight - 84f)) {
+                            if (w.id == AppType.BROWSER && (hitV * w.bmpHeight) > 94f && (hitV * w.bmpHeight) < w.contentBottomPx) {
                                 draggingWindow = w
                                 dragMode = "WEB_SCROLL"
-                                webScrollLastY = rayPitch
+                                webScrollLastPitch = rayPitch
                                 webScrollMoved = false
                                 val px = hitU * w.bmpWidth
                                 val py = hitV * w.bmpHeight
-                                webClickU = ((px - 14f) / (w.bmpWidth - 28f)).coerceIn(0f, 1f)
-                                webClickV = ((py - 122f) / (w.bmpHeight - 206f)).coerceIn(0f, 1f)
+                                webClickU = ((px - 30f) / (w.bmpWidth - 60f)).coerceIn(0f, 1f)
+                                webClickV = ((py - 94f) / (w.contentBottomPx - 98f)).coerceIn(0f, 1f)
                             } else {
                                 dispatchWindowContentClick(w, hitU, hitV)
                             }
@@ -554,31 +510,25 @@ class StereoRenderer(
                     }
                 }
             } else {
-                if (dragMode == "TASKBAR") {
-                    taskbarYaw = rayYaw + dragYawOffset
-                    taskbarPitch = (rayPitch + dragPitchOffset).coerceIn(-55f, 45f)
-                    val ratio = (dragStartHandScale / primary.handScale.coerceAtLeast(0.05f)).coerceIn(0.55f, 1.8f)
-                    taskbarDist = (dragStartDist * ratio).coerceIn(1.0f, 3.2f)
-                } else if (dragMode == "WEB_SCROLL") {
-                    val dp = rayPitch - webScrollLastY
-                    if (abs(dp) > 1.2f) {
+                if (dragMode == "WEB_SCROLL") {
+                    val dp = rayPitch - webScrollLastPitch
+                    if (abs(dp) > 1.1f) {
                         webScrollMoved = true
-                        onWebAction("SCROLL", 0f, dp * 0.14f, "")
-                        webScrollLastY = rayPitch
+                        onWebAction("SCROLL", 0f, dp * 0.16f, "")
+                        webScrollLastPitch = rayPitch
                     }
                 } else if (draggingWindow != null) {
                     val w = draggingWindow!!
                     if (dragMode == "DRAG") {
                         w.yawDeg = rayYaw + dragYawOffset
                         w.pitchDeg = (rayPitch + dragPitchOffset).coerceIn(-55f, 55f)
-                        val ratio = (dragStartHandScale / primary.handScale.coerceAtLeast(0.05f)).coerceIn(0.45f, 2.4f)
-                        w.distance = (dragStartDist * ratio).coerceIn(0.95f, 4.5f)
+                        val ratio = (dragStartHandScale / primary.handScale.coerceAtLeast(0.045f)).coerceIn(0.45f, 2.5f)
+                        w.distance = (dragStartDist * ratio).coerceIn(0.90f, 4.8f)
                     } else if (dragMode == "RESIZE") {
-                        // Smooth relative resizing with huge cinema-screen range (up to 4.5m x 3.2m!)
                         val dYawRad = Math.toRadians((rayYaw - resizeStartYaw).toDouble()).toFloat()
                         val dPitchRad = Math.toRadians((resizeStartPitch - rayPitch).toDouble()).toFloat()
-                        w.width = (resizeStartW + w.distance * dYawRad * 2.2f).coerceIn(0.45f, 4.5f)
-                        w.height = (resizeStartH + w.distance * dPitchRad * 2.2f).coerceIn(0.35f, 3.2f)
+                        w.width = (resizeStartW + w.distance * dYawRad * 2.4f).coerceIn(0.50f, 4.5f)
+                        w.height = (resizeStartH + w.distance * dPitchRad * 2.4f).coerceIn(0.40f, 3.2f)
                     }
                 }
             }
@@ -602,34 +552,28 @@ class StereoRenderer(
         }
     }
 
-    private fun handleTaskbarClick(idx: Int) {
-        // 9 buttons: Web, Calc, Keys, 3D, VP/Ray Mode, Recenter, S-, S+, IPD toggle
+    private fun handleDockClick(idx: Int) {
         when (idx) {
             0 -> toggleAppWindow(AppType.BROWSER)
             1 -> toggleAppWindow(AppType.CALCULATOR)
             2 -> toggleAppWindow(AppType.KEYBOARD)
             3 -> toggleAppWindow(AppType.GALLERY_3D)
-            4 -> { visionProMode = !visionProMode; taskbarDirty = true }
+            4 -> { spaceEnvironmentOn = !spaceEnvironmentOn; dockDirty = true }
             5 -> { pendingRecenter = true }
-            6 -> { taskbarScale = (taskbarScale - 0.15f).coerceAtLeast(0.65f); taskbarDirty = true }
-            7 -> { taskbarScale = (taskbarScale + 0.15f).coerceAtMost(1.6f); taskbarDirty = true }
-            8 -> { lensSpacingMm = if (lensSpacingMm >= 71f) 55f else lensSpacingMm + 2f }
+            6 -> { lensSpacingMm = if (lensSpacingMm >= 71f) 55f else lensSpacingMm + 2f; dockDirty = true }
         }
     }
 
     private fun toggleAppWindow(type: AppType) {
         val w = windows.firstOrNull { it.id == type } ?: return
-        if (!w.isVisible) {
+        if (!w.isVisible || w.isMinimized) {
             w.isVisible = true
             w.isMinimized = false
             w.yawDeg = currentHeadYawDeg
-        } else if (w.isMinimized) {
-            w.isMinimized = false
-            w.yawDeg = currentHeadYawDeg
         } else {
-            w.isMinimized = true
+            w.isVisible = false
         }
-        taskbarDirty = true
+        dockDirty = true
     }
 
     private fun dispatchWindowContentClick(w: XRWindow, u: Float, v: Float) {
@@ -640,73 +584,97 @@ class StereoRenderer(
             AppType.BROWSER -> {
                 val px = u * w.bmpWidth
                 val py = v * w.bmpHeight
-                if (py in 66f..114f) {
+                if (py in 30f..82f) {
                     when {
-                        px in 14f..62f -> onWebAction("BACK", 0f, 0f, "")
-                        px in 68f..116f -> onWebAction("RELOAD", 0f, 0f, "")
-                        px in 122f..182f -> onWebAction("LOAD_URL", 0f, 0f, "https://m.youtube.com")
-                        px in (w.bmpWidth - 288f)..(w.bmpWidth - 238f) -> onWebAction("SCROLL", 0f, -0.8f, "")
-                        px in (w.bmpWidth - 232f)..(w.bmpWidth - 182f) -> onWebAction("SCROLL", 0f, 0.8f, "")
-                        px in (w.bmpWidth - 176f)..(w.bmpWidth - 122f) -> onWebAction("ZOOM_OUT", 0f, 0f, "")
-                        px in (w.bmpWidth - 116f)..(w.bmpWidth - 62f) -> onWebAction("ZOOM_IN", 0f, 0f, "")
-                        px >= w.bmpWidth - 56f -> toggleAppWindow(AppType.KEYBOARD)
+                        px in 32f..82f -> onWebAction("BACK", 0f, 0f, "")
+                        px in 90f..140f -> onWebAction("RELOAD", 0f, 0f, "")
+                        px in 148f..206f -> onWebAction("LOAD_URL", 0f, 0f, "https://m.youtube.com")
+                        px in (w.bmpWidth - 318f)..(w.bmpWidth - 268f) -> onWebAction("SCROLL", 0f, -0.8f, "")
+                        px in (w.bmpWidth - 260f)..(w.bmpWidth - 210f) -> onWebAction("SCROLL", 0f, 0.8f, "")
+                        px in (w.bmpWidth - 202f)..(w.bmpWidth - 148f) -> onWebAction("ZOOM_OUT", 0f, 0f, "")
+                        px in (w.bmpWidth - 140f)..(w.bmpWidth - 86f) -> onWebAction("ZOOM_IN", 0f, 0f, "")
+                        px >= w.bmpWidth - 78f -> toggleAppWindow(AppType.KEYBOARD)
                     }
                 }
             }
         }
     }
 
-    private fun renderTaskbarBitmap() {
-        taskbarBitmap.eraseColor(Color.TRANSPARENT)
-        val rect = RectF(4f, 4f, 1036f, 116f)
-        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(195, 18, 32, 56) }
-        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE; strokeWidth = 3f; color = Color.argb(220, 110, 225, 255)
+    private fun renderDockBitmap() {
+        dockBitmap.eraseColor(Color.TRANSPARENT)
+        val rect = RectF(8f, 10f, 972f, 158f)
+
+        // visionOS Smoked Frosted Glass Pill
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f, 10f, 0f, 158f,
+                Color.argb(215, 48, 52, 62),
+                Color.argb(200, 28, 31, 38),
+                Shader.TileMode.CLAMP
+            )
         }
-        val grip = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (hoveredTaskbarSlot == 0) Color.argb(230, 70, 220, 255) else Color.argb(175, 80, 140, 200)
+        val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 2.5f; color = Color.argb(130, 255, 255, 255)
         }
-        val btn = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(165, 50, 95, 150) }
-        val btnHover = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(235, 65, 205, 255) }
-        val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE; textSize = 20f; isFakeBoldText = true; textAlign = Paint.Align.CENTER
+        dockCanvas.drawRoundRect(rect, 74f, 74f, bg)
+        dockCanvas.drawRoundRect(rect, 74f, 74f, rim)
+
+        val items = listOf(
+            Triple("Safari", "🧭", Color.rgb(10, 132, 255)),
+            Triple("Calc", "🧮", Color.rgb(255, 159, 10)),
+            Triple("Keys", "⌨", Color.rgb(142, 142, 147)),
+            Triple("3D", "🧊", Color.rgb(175, 82, 222)),
+            Triple(if (spaceEnvironmentOn) "Real" else "Space", "✦", Color.rgb(50, 173, 230)),
+            Triple("Center", "◎", Color.rgb(48, 209, 88)),
+            Triple("IPD " + lensSpacingMm.toInt(), "👓", Color.rgb(99, 99, 102))
+        )
+
+        val slotW = 924f / items.size
+        val startX = 28f
+        val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE; textSize = 36f; textAlign = Paint.Align.CENTER
+        }
+        val lblPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(235, 240, 244, 250); textSize = 18f; isFakeBoldText = true; textAlign = Paint.Align.CENTER
+        }
+        val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val hoverRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = 4.5f; color = Color.WHITE
         }
 
-        taskbarCanvas.drawRoundRect(rect, 32f, 32f, bg)
-        taskbarCanvas.drawRoundRect(rect, 32f, 32f, border)
+        for (i in items.indices) {
+            val (name, glyph, col) = items[i]
+            val cx = startX + i * slotW + slotW * 0.5f
+            val cy = 68f
+            val isHov = (hoveredDockSlot == i)
+            val r = if (isHov) 44f else 38f
 
-        val gripRect = RectF(14f, 16f, 96f, 104f)
-        taskbarCanvas.drawRoundRect(gripRect, 20f, 20f, grip)
-        taskbarCanvas.drawText("✥", gripRect.centerX(), gripRect.centerY() + 9f, txt)
-
-        val modeLabel = if (visionProMode) "👁VP" else "✋Ray"
-        val labels = listOf("🌐Web", "🧮Calc", "⌨Key", "🧊3D", modeLabel, "🎯Ctr", "S-", "S+", "IPD")
-        val startX = 104f
-        val slotW = (1026f - startX) / labels.size
-        for (i in labels.indices) {
-            val r = RectF(startX + i * slotW + 3f, 16f, startX + (i + 1) * slotW - 3f, 104f)
-            val p = if (hoveredTaskbarSlot == i + 1) btnHover else btn
-            taskbarCanvas.drawRoundRect(r, 18f, 18f, p)
-            taskbarCanvas.drawText(labels[i], r.centerX(), r.centerY() + 8f, txt)
+            circlePaint.color = col
+            dockCanvas.drawCircle(cx, cy, r, circlePaint)
+            if (isHov) {
+                dockCanvas.drawCircle(cx, cy, r + 3f, hoverRing)
+            }
+            dockCanvas.drawText(glyph, cx, cy + 13f, iconPaint)
+            dockCanvas.drawText(name, cx, 140f, lblPaint)
         }
 
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, taskbarTexId)
-        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, taskbarBitmap, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, dockTexId)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, dockBitmap, 0)
     }
 
-    private fun renderStatusPill(text: String = handStatus) {
+    private fun renderStatusPill(text: String = "visionOS") {
         statusBitmap.eraseColor(Color.TRANSPARENT)
-        val rect = RectF(4f, 4f, 436f, 60f)
-        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(165, 14, 24, 42) }
+        val rect = RectF(6f, 6f, 434f, 50f)
+        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(155, 32, 35, 42) }
         val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE; strokeWidth = 2f; color = Color.argb(190, 100, 220, 255)
+            style = Paint.Style.STROKE; strokeWidth = 1.8f; color = Color.argb(115, 255, 255, 255)
         }
         val txt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.rgb(160, 245, 255); textSize = 22f; isFakeBoldText = true; textAlign = Paint.Align.CENTER
+            color = Color.argb(235, 245, 248, 255); textSize = 20f; isFakeBoldText = true; textAlign = Paint.Align.CENTER
         }
-        statusCanvas.drawRoundRect(rect, 28f, 28f, bg)
-        statusCanvas.drawRoundRect(rect, 28f, 28f, border)
-        statusCanvas.drawText(text, 220f, 40f, txt)
+        statusCanvas.drawRoundRect(rect, 24f, 24f, bg)
+        statusCanvas.drawRoundRect(rect, 24f, 24f, border)
+        statusCanvas.drawText(text, 220f, 35f, txt)
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, statusTexId)
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, statusBitmap, 0)
@@ -715,18 +683,18 @@ class StereoRenderer(
     private fun drawStatusPill() {
         val model = FloatArray(16)
         Matrix.setIdentityM(model, 0)
-        Matrix.translateM(model, 0, 0f, 0.80f, 0f)
-        drawOrientedQuad(identityMatrix, model, statusTexId, 0.64f, 0.10f)
+        Matrix.translateM(model, 0, 0f, 0.82f, 0f)
+        drawOrientedQuad(identityMatrix, model, statusTexId, 0.58f, 0.08f)
     }
 
-    private fun drawHandAuraWandAndCursor() {
+    private fun drawHandHaloAndGazeReticle() {
         GLES30.glUseProgram(overlayProgram)
         val uCol = GLES30.glGetUniformLocation(overlayProgram, "uColor")
         GLES30.glEnableVertexAttribArray(0)
 
+        // 1. Subtle Frosted-White visionOS Hand Halo (gentle translucent outline, never distracting)
         val hands = latestHands
         for (hand in hands) {
-            // 1. Soft translucent Vision Pro hand aura
             boneOverlayBuffer.clear()
             for ((a, b) in handConnections) {
                 boneOverlayBuffer.put(hand.joints[a * 2])
@@ -737,57 +705,48 @@ class StereoRenderer(
             boneOverlayBuffer.position(0)
             GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, boneOverlayBuffer)
 
-            GLES30.glLineWidth(18f)
-            if (hand.isRight) GLES30.glUniform4f(uCol, 0.25f, 0.85f, 1.0f, 0.22f)
-            else GLES30.glUniform4f(uCol, 0.85f, 0.45f, 1.0f, 0.22f)
-            GLES30.glDrawArrays(GLES30.GL_LINES, 0, handConnections.size * 2)
-
-            GLES30.glLineWidth(5f)
-            if (hand.isRight) GLES30.glUniform4f(uCol, 0.65f, 0.96f, 1.0f, 0.65f)
-            else GLES30.glUniform4f(uCol, 1.0f, 0.70f, 0.96f, 0.65f)
-            GLES30.glDrawArrays(GLES30.GL_LINES, 0, handConnections.size * 2)
-        }
-
-        // 2. Virtual Magic Wand / Laser Pointer Beam from primary hand (even held low!) to the mouse cursor
-        val primary = hands.firstOrNull()
-        if (primary != null) {
-            wandOverlayBuffer.clear()
-            wandOverlayBuffer.put(primary.joints[8 * 2])     // Index fingertip X
-            wandOverlayBuffer.put(primary.joints[8 * 2 + 1]) // Index fingertip Y
-            wandOverlayBuffer.put(cursorX)
-            wandOverlayBuffer.put(cursorY)
-            wandOverlayBuffer.position(0)
-            GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, wandOverlayBuffer)
-            GLES30.glLineWidth(5f)
-            if (cursorIsPinching) {
-                GLES30.glUniform4f(uCol, 0.25f, 1.0f, 0.55f, 0.75f)
+            GLES30.glLineWidth(14f)
+            if (hand.isPinching) {
+                GLES30.glUniform4f(uCol, 0.25f, 0.65f, 1.0f, 0.22f)
             } else {
-                GLES30.glUniform4f(uCol, 0.45f, 0.92f, 1.0f, 0.48f)
+                GLES30.glUniform4f(uCol, 1.0f, 1.0f, 1.0f, 0.16f)
             }
-            GLES30.glDrawArrays(GLES30.GL_LINES, 0, 2)
+            GLES30.glDrawArrays(GLES30.GL_LINES, 0, handConnections.size * 2)
+
+            GLES30.glLineWidth(3.5f)
+            if (hand.isPinching) {
+                GLES30.glUniform4f(uCol, 0.45f, 0.80f, 1.0f, 0.55f)
+            } else {
+                GLES30.glUniform4f(uCol, 1.0f, 1.0f, 1.0f, 0.38f)
+            }
+            GLES30.glDrawArrays(GLES30.GL_LINES, 0, handConnections.size * 2)
         }
 
-        // 3. Always-visible crisp Apple Vision Pro Mouse Reticle (active even when hand rests low!)
-        val radius = if (primary != null) (0.044f - cursorPinchRatio * 0.022f) else 0.022f
+        // 2. Minimalist Apple visionOS Center Gaze Reticle
+        val primary = hands.firstOrNull()
+        val pinching = primary?.isPinching == true
+        val pinchRatio = primary?.pinchRatio ?: 0f
+        val radius = 0.026f - pinchRatio * 0.013f
+
         ringOverlayBuffer.clear()
-        for (k in 0 until 24) {
-            val ang = (2.0 * PI * k / 24).toFloat()
-            ringOverlayBuffer.put(cursorX + cos(ang) * radius)
-            ringOverlayBuffer.put(cursorY + sin(ang) * radius)
+        for (k in 0 until 28) {
+            val ang = (2.0 * PI * k / 28).toFloat()
+            ringOverlayBuffer.put(cos(ang) * radius)
+            ringOverlayBuffer.put(sin(ang) * radius)
         }
         ringOverlayBuffer.position(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, ringOverlayBuffer)
-        GLES30.glLineWidth(5f)
+        GLES30.glLineWidth(4f)
         when {
-            cursorIsPinching -> GLES30.glUniform4f(uCol, 0.2f, 1.0f, 0.45f, 1.0f)
-            primary != null -> GLES30.glUniform4f(uCol, 1.0f, 1.0f, 1.0f, 0.95f)
-            else -> GLES30.glUniform4f(uCol, 0.75f, 0.92f, 1.0f, 0.55f)
+            pinching -> GLES30.glUniform4f(uCol, 0.04f, 0.52f, 1.0f, 1.0f) // Apple Blue
+            primary != null -> GLES30.glUniform4f(uCol, 1.0f, 1.0f, 1.0f, 0.92f)
+            else -> GLES30.glUniform4f(uCol, 1.0f, 1.0f, 1.0f, 0.55f)
         }
-        GLES30.glDrawArrays(GLES30.GL_LINE_LOOP, 0, 24)
+        GLES30.glDrawArrays(GLES30.GL_LINE_LOOP, 0, 28)
 
         dotOverlayBuffer.clear()
-        dotOverlayBuffer.put(cursorX)
-        dotOverlayBuffer.put(cursorY)
+        dotOverlayBuffer.put(0f)
+        dotOverlayBuffer.put(0f)
         dotOverlayBuffer.position(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, dotOverlayBuffer)
         GLES30.glDrawArrays(GLES30.GL_POINTS, 0, 1)
@@ -872,12 +831,12 @@ class StereoRenderer(
         GLES30.glDisableVertexAttribArray(1)
     }
 
-    private fun updateTaskbarTransform() {
-        Matrix.setIdentityM(taskbarModelMatrix, 0)
-        Matrix.rotateM(taskbarModelMatrix, 0, -taskbarYaw, 0f, 1f, 0f)
-        Matrix.rotateM(taskbarModelMatrix, 0, taskbarPitch, 1f, 0f, 0f)
-        Matrix.translateM(taskbarModelMatrix, 0, 0f, 0f, -taskbarDist)
-        Matrix.invertM(taskbarInvMatrix, 0, taskbarModelMatrix, 0)
+    private fun updateDockTransform() {
+        Matrix.setIdentityM(dockModelMatrix, 0)
+        Matrix.rotateM(dockModelMatrix, 0, -dockYaw, 0f, 1f, 0f)
+        Matrix.rotateM(dockModelMatrix, 0, dockPitch, 1f, 0f, 0f)
+        Matrix.translateM(dockModelMatrix, 0, 0f, 0f, -dockDist)
+        Matrix.invertM(dockInvMatrix, 0, dockModelMatrix, 0)
     }
 
     private fun computeHeadViewMatrix(): FloatArray {
@@ -1021,18 +980,16 @@ class StereoRenderer(
             in vec2 vUV;
             out vec4 fragColor;
             void main() {
-                vec2 d = vUV - vec2(0.5);
-                float vig = smoothstep(0.75, 0.42, length(d));
-                fragColor = vec4(texture(uCamTex, vUV).rgb, 0.85 * vig);
+                fragColor = vec4(texture(uCamTex, vUV).rgb, 1.0);
             }
         """.trimIndent()
         cameraProgram = buildProgram(vs, fs)
 
         val quad = floatArrayOf(
-            -1f,  1f, 0.05f, 0.0f,
-            -1f, -1f, 0.05f, 1.0f,
-             1f,  1f, 0.95f, 0.0f,
-             1f, -1f, 0.95f, 1.0f
+            -1f,  1f, 0.04f, 0.0f,
+            -1f, -1f, 0.04f, 1.0f,
+             1f,  1f, 0.96f, 0.0f,
+             1f, -1f, 0.96f, 1.0f
         )
         cameraQuadBuffer = toFloatBuffer(quad)
     }
@@ -1053,7 +1010,7 @@ class StereoRenderer(
         GLES30.glDisableVertexAttribArray(1)
     }
 
-    private fun initEnvironment() {
+    private fun initStarfield() {
         val vs = """
             #version 300 es
             uniform mat4 uMVP;
@@ -1072,53 +1029,31 @@ class StereoRenderer(
         """.trimIndent()
         envProgram = buildProgram(vs, fs)
 
-        val lines = mutableListOf<Float>()
-        val size = 14
-        val y = -1.4f
-        for (i in -size..size) {
-            val f = i.toFloat()
-            lines.addAll(listOf(f, y, -size.toFloat(), f, y, size.toFloat()))
-            lines.addAll(listOf(-size.toFloat(), y, f, size.toFloat(), y, f))
-        }
-        val ringSteps = 48
-        val radius = 10f
-        for (i in 0 until ringSteps) {
-            val a1 = (2.0 * Math.PI * i / ringSteps).toFloat()
-            val a2 = (2.0 * Math.PI * (i + 1) / ringSteps).toFloat()
-            lines.addAll(listOf(cos(a1) * radius, 0f, sin(a1) * radius, cos(a2) * radius, 0f, sin(a2) * radius))
-        }
-        envGridCount = lines.size / 3
-
+        val stars = mutableListOf<Float>()
         val rnd = Random(42)
-        val starCount = 350
-        for (s in 0 until starCount) {
+        envStarCount = 600
+        for (s in 0 until envStarCount) {
             val theta = rnd.nextFloat() * 2f * Math.PI.toFloat()
-            val phi = (rnd.nextFloat() - 0.2f) * Math.PI.toFloat() * 0.6f
-            val r = 18f
-            lines.addAll(listOf(
+            val phi = (rnd.nextFloat() - 0.5f) * Math.PI.toFloat() * 0.9f
+            val r = 20f
+            stars.addAll(listOf(
                 r * cos(phi) * cos(theta),
                 r * sin(phi),
                 r * cos(phi) * sin(theta)
             ))
         }
-        envStarCount = starCount
-        envBuffer = toFloatBuffer(lines.toFloatArray())
+        envBuffer = toFloatBuffer(stars.toFloatArray())
     }
 
-    private fun drawEnvironment(mvp: FloatArray) {
+    private fun drawStarfield(mvp: FloatArray) {
         GLES30.glUseProgram(envProgram)
         GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(envProgram, "uMVP"), 1, false, mvp, 0)
         val buf = envBuffer ?: return
         buf.position(0)
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 0, buf)
-
-        GLES30.glUniform4f(GLES30.glGetUniformLocation(envProgram, "uColor"), 0.22f, 0.68f, 0.98f, 0.48f)
-        GLES30.glDrawArrays(GLES30.GL_LINES, 0, envGridCount)
-
-        GLES30.glUniform4f(GLES30.glGetUniformLocation(envProgram, "uColor"), 0.75f, 0.92f, 1.0f, 0.8f)
-        GLES30.glDrawArrays(GLES30.GL_POINTS, envGridCount, envStarCount)
-
+        GLES30.glUniform4f(GLES30.glGetUniformLocation(envProgram, "uColor"), 0.88f, 0.94f, 1.0f, 0.9f)
+        GLES30.glDrawArrays(GLES30.GL_POINTS, 0, envStarCount)
         GLES30.glDisableVertexAttribArray(0)
     }
 
@@ -1148,7 +1083,7 @@ class StereoRenderer(
             layout(location = 0) in vec2 aPos;
             void main() {
                 gl_Position = vec4(aPos, 0.0, 1.0);
-                gl_PointSize = 14.0;
+                gl_PointSize = 10.0;
             }
         """.trimIndent()
         val fs = """
